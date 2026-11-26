@@ -1,0 +1,359 @@
+#include "fetcher.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <fcntl.h>
+#include <random>
+#include <sys/mman.h>
+#include <unistd.h>
+
+using Clock = std::chrono::steady_clock;
+
+static double seconds_since(Clock::time_point t0) {
+    return std::chrono::duration<double>(Clock::now() - t0).count();
+}
+
+static bool pread_full(int fd, uint8_t * buf, uint64_t bytes, uint64_t offset) {
+    while (bytes > 0) {
+        const ssize_t n = pread(fd, buf, bytes, (off_t) offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        buf += n; bytes -= (uint64_t) n; offset += (uint64_t) n;
+    }
+    return true;
+}
+
+Fetcher::Fetcher(const ExpertMap & map, FetchConfig cfg) : map_(map), cfg_(cfg) {}
+
+Fetcher::~Fetcher() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_ = true;
+    }
+    cv_.notify_all();
+    for (auto & t : workers_) t.join();
+    if (mapping_) munmap((void *) mapping_, map_.file_bytes);
+    if (fd_ >= 0) close(fd_);
+}
+
+bool Fetcher::open(std::string & err) {
+    fd_ = ::open(map_.path.c_str(), O_RDONLY);
+    if (fd_ < 0) { err = "open " + map_.path + ": " + strerror(errno); return false; }
+    fcntl(fd_, F_RDAHEAD, 0);   // we size our own reads
+    page_ = (size_t) getpagesize();
+    if (cfg_.check_resident) {
+        void * p = mmap(nullptr, map_.file_bytes, PROT_READ, MAP_SHARED, fd_, 0);
+        if (p == MAP_FAILED) { err = std::string("mmap: ") + strerror(errno); return false; }
+        mapping_ = (const uint8_t *) p;
+    }
+    const size_t n_all = (size_t) map_.n_layer * map_.n_expert;
+    pending_.assign(n_all, nullptr);
+    count_.assign(n_all, 0);
+    last_.assign(n_all, 0);
+    admitted_.assign(n_all, 0);
+    n_admitted_.assign(map_.n_layer, 0);
+    for (int i = 0; i < cfg_.threads; i++) workers_.emplace_back([this] { worker(); });
+    return true;
+}
+
+double Fetcher::resident_fraction(int layer, int expert) {
+    if (!mapping_) return 0.0;
+    uint64_t pages = 0, resident = 0;
+    thread_local std::vector<uint8_t> vec;
+    for (const auto & r : map_.slices[layer][expert]) {
+        const uint64_t a = r.offset / page_ * page_, b = (r.offset + r.bytes + page_ - 1) / page_ * page_;
+        vec.resize((b - a) / page_);
+        if (mincore((void *) (mapping_ + a), b - a, (char *) vec.data()) != 0) continue;
+        for (uint8_t v : vec) resident += (v & MINCORE_INCORE) != 0;
+        pages += vec.size();
+    }
+    return pages ? (double) resident / pages : 0.0;
+}
+
+std::vector<Fetcher::Job> Fetcher::plan(int layer, int expert, const std::shared_ptr<Batch> & b) {
+    std::vector<Job> jobs;
+    thread_local std::vector<uint8_t> vec_;   // mincore output; plan() needs no lock
+    auto emit = [&](uint64_t a, uint64_t end) {
+        for (uint64_t o = a; o < end; o += cfg_.chunk_bytes) jobs.push_back({o, std::min(cfg_.chunk_bytes, end - o), b, Job::read, cfg_.zero_copy});
+    };
+    for (const auto & r : map_.slices[layer][expert]) {
+        if (!mapping_) { emit(r.offset, r.offset + r.bytes); continue; }
+        const uint64_t a = r.offset / page_ * page_, end = (r.offset + r.bytes + page_ - 1) / page_ * page_;
+        vec_.resize((end - a) / page_);
+        if (mincore((void *) (mapping_ + a), end - a, (char *) vec_.data()) != 0) { emit(r.offset, r.offset + r.bytes); continue; }
+        // collect runs of missing pages, bridging small resident gaps
+        int64_t run_start = -1, last_missing = -1;
+        for (size_t i = 0; i < vec_.size(); i++) {
+            if (vec_[i] & MINCORE_INCORE) continue;
+            if (run_start >= 0 && (i - last_missing - 1) * page_ > cfg_.merge_gap) {
+                emit(a + run_start * page_, a + (last_missing + 1) * page_);
+                run_start = -1;
+            }
+            if (run_start < 0) run_start = (int64_t) i;
+            last_missing = (int64_t) i;
+        }
+        if (run_start >= 0) emit(a + run_start * page_, a + (last_missing + 1) * page_);
+    }
+    return jobs;
+}
+
+void Fetcher::enqueue(std::vector<Job> & jobs, bool urgent) {
+    if (urgent) for (auto it = jobs.rbegin(); it != jobs.rend(); ++it) queue_.push_front(*it);
+    else for (auto & j : jobs) queue_.push_back(j);
+}
+
+// Applies f(addr, len) to the whole pages inside an expert's ranges. Boundary pages that may also
+// hold a neighbouring expert's bytes are left alone.
+template <class F> static void for_inner_pages(const std::vector<ByteRange> & ranges, const uint8_t * base, size_t page, F f) {
+    for (const auto & r : ranges) {
+        const uint64_t a = (r.offset + page - 1) / page * page, b = (r.offset + r.bytes) / page * page;
+        if (b > a) f((void *) (base + a), (size_t) (b - a));
+    }
+}
+
+// LFU over each layer's experts: at most cache_per_layer experts per layer are "admitted". When a
+// needed expert isn't admitted and the layer is full, the least-used admitted expert not needed right
+// now (oldest on ties) is evicted. If every admitted expert is needed (a long prompt), the new one is
+// used without being admitted. Admitted experts are pinned with mlock() once read (if cfg_.pin), so
+// the OS can't evict them; evicted ones are unpinned (pin) or deactivated with MADV_DONTNEED.
+// Returns the experts admitted by this call.
+std::vector<int> Fetcher::steer(int layer, const int32_t * experts, int n) {
+    std::vector<int> admitted;
+    const int cap = cfg_.cache_per_layer;
+    if (cap <= 0 || !mapping_) return admitted;
+    tick_++;
+    const size_t base = (size_t) layer * map_.n_expert;
+    auto needed = [&](int e) { return std::find(experts, experts + n, e) != experts + n; };
+    for (int i = 0; i < n; i++) {
+        const int e = experts[i];
+        if (e < 0 || e >= map_.n_expert) continue;
+        count_[base + e]++;
+        last_[base + e] = tick_;
+    }
+    for (int i = 0; i < n; i++) {
+        const int e = experts[i];
+        if (e < 0 || e >= map_.n_expert || admitted_[base + e]) continue;
+        if (n_admitted_[layer] >= cap) {
+            int victim = -1;
+            for (int x = 0; x < map_.n_expert; x++) {
+                if (!admitted_[base + x] || needed(x)) continue;
+                if (victim < 0 || count_[base + x] < count_[base + victim] ||
+                    (count_[base + x] == count_[base + victim] && last_[base + x] < last_[base + victim])) victim = x;
+            }
+            if (victim < 0) continue;   // bypass
+            admitted_[base + victim] = 0;
+            n_admitted_[layer]--;
+            stats_.experts_evicted++;
+            if (cfg_.pin) {   // unpin on an I/O thread, behind any pending pin of the same expert
+                Job j{0, 0, nullptr, Job::unpin, false};
+                j.layer = layer; j.expert = victim;
+                queue_.push_back(j);
+            } else {
+                for_inner_pages(map_.slices[layer][victim], mapping_, page_, [&](void * a, size_t len) { madvise(a, len, MADV_DONTNEED); });
+            }
+        }
+        admitted_[base + e] = 1;
+        n_admitted_[layer]++;
+        admitted.push_back(e);
+    }
+    return admitted;
+}
+
+void Fetcher::fetch(int layer, const int32_t * experts, int n) {
+    const auto t0 = Clock::now();
+    std::vector<std::shared_ptr<Batch>> wait;
+    std::vector<int> pin_now, todo;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        pin_now = steer(layer, experts, n);
+        for (int i = 0; i < n; i++) {
+            const int e = experts[i];
+            if (e < 0 || e >= map_.n_expert) continue;
+            stats_.experts_requested++;
+            auto & pend = pending_[(size_t) layer * map_.n_expert + e];
+            if (pend) {   // being prefetched: wait for it, and move its queued work to the front
+                stats_.experts_waited++;
+                promote(pend);
+                wait.push_back(pend);
+            } else {
+                todo.push_back(e);
+            }
+        }
+    }
+    cv_.notify_all();
+    // mincore() outside the lock, so the I/O threads keep going meanwhile
+    std::vector<std::pair<std::shared_ptr<Batch>, std::vector<Job>>> planned;
+    for (int e : todo) {
+        auto b = std::make_shared<Batch>();
+        b->layer = layer; b->expert = e;
+        planned.emplace_back(b, plan(layer, e, b));
+        // big batches (a prompt needs most experts of every layer) read faster with pread
+        if (n > map_.n_expert_used) for (auto & j : planned.back().second) j.zero_copy = false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto & [b, jobs] : planned) {
+            if (jobs.empty()) { stats_.experts_resident++; continue; }
+            b->remaining = (int) jobs.size();
+            pending_[(size_t) layer * map_.n_expert + b->expert] = b;
+            enqueue(jobs, true);
+            wait.push_back(b);
+        }
+    }
+    cv_.notify_all();
+    for (auto & b : wait) {
+        std::unique_lock<std::mutex> lk(b->mu);
+        b->cv.wait(lk, [&] { return b->done; });
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    stats_.wait_s += seconds_since(t0);
+    // mlock() costs ~ms per expert, so it runs on an I/O thread, off the critical path
+    if (cfg_.pin && !pin_now.empty()) {
+        for (int e : pin_now) {
+            Job j{0, 0, nullptr, Job::pin, false};
+            j.layer = layer; j.expert = e;
+            queue_.push_back(j);
+        }
+        cv_.notify_all();
+    }
+}
+
+// Moves the queued jobs of batch b to the front of the queue (caller holds mu_).
+void Fetcher::promote(const std::shared_ptr<Batch> & b) {
+    b->urgent = true;
+    std::vector<Job> mine;
+    for (auto it = queue_.begin(); it != queue_.end();) {
+        if (it->batch == b) { mine.push_back(*it); it = queue_.erase(it); }
+        else ++it;
+    }
+    enqueue(mine, true);
+}
+
+// Queues a planning job per expert; an I/O thread checks residency and queues the reads, so the
+// caller (the model's thread) never blocks on mincore() or I/O.
+void Fetcher::prefetch(int layer, const int32_t * experts, int n) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (int i = 0; i < n; i++) {
+            const int e = experts[i];
+            if (e < 0 || e >= map_.n_expert) continue;
+            auto & pend = pending_[(size_t) layer * map_.n_expert + e];
+            if (pend) continue;
+            auto b = std::make_shared<Batch>();
+            b->layer = layer; b->expert = e;
+            b->remaining = 1;
+            pend = b;
+            queue_.push_back({0, 0, b, Job::plan, cfg_.zero_copy});
+        }
+    }
+    cv_.notify_all();
+}
+
+void Fetcher::finish(const std::shared_ptr<Batch> & b) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto & pend = pending_[(size_t) b->layer * map_.n_expert + b->expert];
+        if (pend == b) pend = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lk(b->mu);
+        b->done = true;
+    }
+    b->cv.notify_all();
+}
+
+void Fetcher::worker() {
+    std::vector<uint8_t> buf(cfg_.chunk_bytes);
+    for (;;) {
+        Job job;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+            if (stop_) return;
+            job = queue_.front();
+            queue_.pop_front();
+        }
+        if (job.kind == Job::pin || job.kind == Job::unpin) {
+            uint64_t failed = 0;
+            for_inner_pages(map_.slices[job.layer][job.expert], mapping_, page_, [&](void * a, size_t len) {
+                failed += (job.kind == Job::pin ? mlock(a, len) : munlock(a, len)) != 0;
+            });
+            if (failed && job.kind == Job::pin) { std::lock_guard<std::mutex> lk(mu_); stats_.pin_failures += failed; }
+            continue;
+        }
+        if (job.kind == Job::plan) {
+            auto jobs = plan(job.batch->layer, job.batch->expert, job.batch);
+            if (jobs.empty()) { finish(job.batch); continue; }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                stats_.experts_prefetched++;
+                job.batch->remaining = (int) jobs.size();
+                enqueue(jobs, job.batch->urgent);
+            }
+            cv_.notify_all();
+            continue;
+        }
+        bool ok;
+        if (job.zero_copy) {
+            // F_RDADVISE fills the page cache without copying to user space. On APFS it returns
+            // about when the read is done; the 1-byte pread then makes sure the range has arrived.
+            radvisory ra{(off_t) job.offset, (int) job.bytes};
+            uint8_t byte;
+            ok = fcntl(fd_, F_RDADVISE, &ra) == 0 && pread(fd_, &byte, 1, (off_t) (job.offset + job.bytes - 1)) == 1;
+            if (!ok) ok = pread_full(fd_, buf.data(), job.bytes, job.offset);
+        } else {
+            ok = pread_full(fd_, buf.data(), job.bytes, job.offset);
+        }
+        // Touch the freshly read pages through llama.cpp's own mapping, so its compute threads don't
+        // take the (soft) page faults later: they happen here, in parallel and often off the critical path.
+        const uint8_t * base = model_base_.load(std::memory_order_acquire);
+        if (ok && cfg_.prefault && base) {
+            uint64_t sum = 0;
+            for (uint64_t o = (job.offset + page_ - 1) / page_ * page_; o < job.offset + job.bytes; o += page_)
+                sum += *(const volatile uint8_t *) (base + o);
+            touch_sink_ += sum;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (ok) { stats_.bytes_read += job.bytes; stats_.chunks++; }
+        }
+        if (--job.batch->remaining == 0) finish(job.batch);
+    }
+}
+
+FetchStats Fetcher::stats() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return stats_;
+}
+
+double bench_expert_reads(const ExpertMap & map, int threads, uint64_t chunk_bytes, double seconds) {
+    std::atomic<uint64_t> total{0};
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> ts;
+    for (int t = 0; t < threads; t++) {
+        ts.emplace_back([&, t] {
+            const int fd = ::open(map.path.c_str(), O_RDONLY);
+            if (fd < 0) return;
+            fcntl(fd, F_NOCACHE, 1);
+            std::vector<uint8_t> buf(chunk_bytes);
+            std::mt19937 rng(1234 + t);
+            while (!stop) {
+                const int l = (int) (rng() % map.n_layer), e = (int) (rng() % map.n_expert);
+                for (const auto & r : map.slices[l][e]) {
+                    for (uint64_t o = 0; o < r.bytes && !stop; o += chunk_bytes) {
+                        const uint64_t n = std::min(chunk_bytes, r.bytes - o);
+                        if (pread_full(fd, buf.data(), n, r.offset + o)) total += n;
+                    }
+                }
+            }
+            close(fd);
+        });
+    }
+    const auto t0 = Clock::now();
+    std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
+    stop = true;
+    for (auto & t : ts) t.join();
+    return total / seconds_since(t0) / 1e9;
+}

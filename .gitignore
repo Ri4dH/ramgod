@@ -1,0 +1,13 @@
+# build output
+/build/
+# benchmark run logs (summaries live in docs/reports/)
+/runs/
+# model weights never belong in the repo
+*.gguf
+# local tooling
+.DS_Store
+/.claude/
+__pycache__/
+*.pyc
+# sample texts carry their own licenses; recreate with scripts/fetch_sample_texts.sh
+/data/*.txt

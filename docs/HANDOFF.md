@@ -1,0 +1,196 @@
+# ramgod: engineering log / handoff
+
+## Goal
+Run AI models larger than RAM on a Mac by streaming weights from the SSD, faster than what exists today (macOS swap or llama.cpp mmap).
+
+The plan is **not** to make the SSD act like RAM. That's capped by bandwidth: unified RAM is ~68 GB/s, the SSD ~2 GB/s. The plan is to **read fewer bytes per token and read them more efficiently**:
+1. Use Mixture-of-Experts (MoE) models. Only a few experts are active per token.
+2. Keep the non-expert weights and frequently used ("hot") experts resident in RAM.
+3. Predict and prefetch the experts the next layers will need, overlapping SSD reads with compute.
+4. Lay the weights out on disk so each fetch is one large read. 8 MB reads are ~50x faster than 4 KB reads.
+
+Prior art to know: Apple's "LLM in a Flash" paper, PowerInfer, FlexGen, AirLLM, llama.cpp `--n-cpu-moe` / `-ot` expert offload.
+
+## Machine (the user's)
+- Apple M1, **8 GB RAM**, 494 GB SSD, macOS 26.5.1. Disk free swings between ~2 and 37 GB depending on swap.
+- Docker Desktop's VM, Chrome and others are usually running. Swap sits at 8.5–10 GB, which makes benchmarks noisy and can briefly fill the disk. Benchmark only after a reboot with those closed.
+- **Benchmark plugged in with Low Power Mode off.** On battery in Low Power Mode, the small model ran at 30 tok/s instead of 60.
+- After a reboot on the charger, macOS runs Spotlight (`mds_stores`) and photo analysis (`mediaanalysisd`). They take RAM away from caching the model and change big-model tok/s by 20–50% between runs.
+
+## What exists
+| Path | What |
+|---|---|
+| `scripts/offload_bench.py` | Benchmark. Modes: `ssd` (raw read speed per block size), `llm` (llama-bench configs + bytes read per token), `all` (both + writes report). |
+| `docs/reports/offload-baseline.md` | Results of the latest `all` run (overwritten by each run). The clean-run results are copied below. |
+| `~/models/gpt-oss-20b-Q4_K_M.gguf` | 11.6 GB MoE test model (unsloth). Outside the project. |
+| `~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf` | 0.8 GB model that fits in RAM (sets the speed ceiling). |
+| `brew install llama.cpp` | Installed (v1.0.0, Metal). Provides `llama-bench`, `llama-cli`, `llama-gguf`, `llama-eval-callback`, etc. Headers and libs are in `$(brew --prefix llama.cpp)` and `$(brew --prefix ggml)`. |
+| `scripts/expert_trace.cpp` | Expert routing tracer. Links libllama, reads the `ffn_moe_topk-<layer>` tensors through the eval callback, and writes `<out>.csv` (phase, token, layer, experts) and `<out>.meta.json` (expert byte sizes and file offsets from the GGUF). Build: `make trace` (output in `build/`). |
+| `scripts/expert_analyze.py` | Reads traces and reports skew, reuse, and per-layer cache simulations (LRU, LFU, static hot set, Belady + bypass): hit rate, MB per token, RAM, I/O-only tok/s. |
+| `data/{prose,code,docs}.txt` | Input texts: 2 Wikipedia articles, Python's `json/decoder.py`, the zsh man page. |
+| `data/traces/` | Traces: `prose`, `code`, `docs` (1,024 prefill tokens each), `prose-gen` (256 prefill + 128 greedy-generated tokens). |
+| `docs/reports/expert-trace.md` | Full step 2 analysis tables. |
+| `scripts/expert_sim.py` | Step 3 simulator: per-layer LFU cache + next-layer prefetch (co-occurrence / previous-token predictors) + timing model → ms/token. |
+| `src/` | **The engine (`ramgod`).** `ramgod.cpp` (CLI, llama.cpp hook, stats), `fetcher.{h,cpp}` (parallel pread fetcher into the page cache, LFU set, `mlock` pinning), `expert_cache.{h,cpp}` (engine-owned anonymous expert cache; thrashes on 8 GB, see below), `expert_map.{h,cpp}` (GGUF → per-expert byte ranges), `pregate.{h,cpp}` (next-layer predictor). Build: `make` → `build/ramgod`. |
+| `runs/` | JSON results of engine runs (`--json`). |
+| `scripts/engine_ab.py` | Alternating A/B benchmark of engine configs (median of rounds), writes `reports/engine-ab.md`. |
+| `src/pregate.{h,cpp}` | Next-layer expert predictor (pre-gating). |
+
+Run from the project root (`~/ramgod`):
+```
+./build/ramgod run -m ~/models/gpt-oss-20b-Q4_K_M.gguf -p "your prompt" -n 64 --mode fetch
+./build/ramgod bench-fetch -m ~/models/gpt-oss-20b-Q4_K_M.gguf
+python3 scripts/offload_bench.py all --small ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf --big ~/models/gpt-oss-20b-Q4_K_M.gguf
+./build/expert_trace -m ~/models/gpt-oss-20b-Q4_K_M.gguf -f data/prose.txt -o data/traces/prose -n 1024 -b 256 2>/dev/null
+python3 scripts/expert_analyze.py data/traces/{prose,code,docs,prose-gen} --report docs/reports/expert-trace.md
+```
+Commands must be on one line, or use `\` continuations. Pasting the multi-line form without backslashes broke once.
+
+## Clean baseline (step 1, done 2026-11-26)
+Two runs after a reboot with Docker and Chrome closed. Run 1 was on battery in Low Power Mode. Run 2 was plugged in, with Spotlight and photo analysis running.
+
+SSD reads (page cache bypassed, 1 thread, QD1): 4 KB ≈ 32 MB/s (7.9k IOPS), 16 KB ≈ 115–150 MB/s, 64 KB ≈ 380–450 MB/s, 1 MB ≈ 1.3–1.4 GB/s, **8 MB ≈ 2.3 GB/s**.
+
+| Config | Run 1 tok/s | Run 2 tok/s | Run 1 MB read/token | Run 2 MB read/token |
+|---|---:|---:|---:|---:|
+| Small model, in RAM (GPU) | 30.2 (Low Power Mode) | **59.5** | n/a | n/a |
+| gpt-oss-20b, mmap, CPU only (`-ngl 0 -lm mmap --repack 0`) | 0.73 | 0.39 | 777 | 1,549 |
+| gpt-oss-20b, attn on GPU + experts on CPU (`-ngl 99 -ncmoe 99 -lm mmap --repack 0`) | **0.83** | 0.65 | 691 | 853 |
+
+MB read/token counts file pageins and includes model load, so it overstates the steady-state figure.
+
+**Baseline to beat: 0.83 tok/s** (GPU attention + CPU experts, best run).
+
+What this shows:
+- **Generation is limited by SSD reads.** In every big-model run the model pulled ~550–600 MB/s from the SSD. tok/s ≈ that rate ÷ MB read per token, so the runs differ only in how much of the model the page cache kept. **Track MB read per token as the main metric.** tok/s depends on what else is using RAM.
+- **llama.cpp's page faults produce ~18 KB reads.** iostat during generation (run 1, GPU config) showed ~18 KB per read, ~24k reads/s, ~415 MB/s. The same SSD does 2.3 GB/s with 8 MB reads, so there's roughly 5x headroom from read size alone.
+- **The page cache already covers ~75–80% of each token.** The active set is ~2.31 GB per token (below), but steady-state reads were ~500 MB per token (415 MB/s × 1.2 s per token).
+- If those ~500 MB were read in 8 MB chunks at ~2 GB/s, a token would take ~0.25 s, about **3–4 tok/s**, before any smarter expert caching.
+
+Model facts (from the GGUF tensor table): expert tensors 10.18 GB, other weights 1.03 GB, token_embd 0.40 GB. 32 experts, top-4. **Active set ≈ 1.03 + 10.18 × 4/32 ≈ 2.31 GB per token.**
+
+The first, noisy baseline (heavy swap, Docker running) gave 0.18 / 0.29 tok/s. Ignore it.
+
+## Expert routing (step 2, done 2026-11-26)
+gpt-oss-20b: 24 layers × 32 experts, top-4. **One expert = 13.25 MB**, stored as 3 slices (gate/up/down) of ~4.4 MB, each contiguous in the GGUF, because the expert index is the outermost dimension. Reading an expert is already 3 large reads, so the file may not need re-laying out.
+
+| Trace | Top-4 share | Top-8 share | Reuse from previous token | Reuse from previous 16 |
+|---|---:|---:|---:|---:|
+| Uniform (no structure) | 12.5% | 25% | 12.5% | n/a |
+| prose | 49% | 72% | 48% | 94% |
+| code | 46% | 70% | 45% | 93% |
+| docs (zsh man page) | 39% | 60% | 42% | 92% |
+| generated tokens (128) | 43% | 66% | 46% | 92% |
+
+Expert MB read per token with a per-layer cache of N experts (no cache = 1,272 MB). RAM = cache + 1.03 GB of non-expert weights:
+
+| N per layer | RAM | LFU (prose / code / docs / gen) | Belady + bypass, optimal (prose / code / docs / gen) |
+|---:|---:|---|---|
+| 8 | 3.6 GB | 333 / 356 / 454 / 407 | 217 / 230 / 295 / 243 |
+| 12 | 4.9 GB | 174 / 204 / 286 / 247 | 104 / 116 / 160 / 126 |
+| 16 | 6.1 GB (too big) | 92 / 116 / 167 / 141 | 50 / 60 / 84 / 69 |
+
+What this shows:
+- **Routing is strongly skewed and local in time.** The top 4 experts per layer take 39–49% of picks (uniform: 12.5%), and nearly half of each token's experts were also used by the token before.
+- **The hot set depends on the content.** A fixed hot set ranked on the other texts hit only 28–36% at N=8, against 60–72% when ranked on the same text. **The cache must adapt online (LFU/LRU), not be a precomputed list.** LFU beats LRU by a few points. They tie at N=4.
+- **Generated tokens behave like prefill tokens** (46% reuse, similar hit rates). Prefill traces are a fair, ~40x faster substitute for decode traces.
+- **The page cache already achieves roughly the N≈8 level.** In step 1, steady-state reads were ~500 MB per token. Caching alone at N=8–10 gains little. **The big gains are (a) read speed** (13 MB expert reads at ~2 GB/s instead of 18 KB page faults at ~0.4 GB/s) **and (b) closing the LFU → Belady gap** (~1.7x fewer bytes) with prediction or prefetch.
+- I/O-only bound at N=10–12 with LFU at 2 GB/s: ~0.1–0.15 s per token, so **~6–10 tok/s before compute**. Compute time per token is still unmeasured, and it will likely be the real ceiling.
+- The tracer's own decode ran at 0.22 tok/s (CPU only, every-layer callback sync, all-token logits). That's not a benchmark.
+
+This llama.cpp build has `--lazy-mode` (on-demand row reads of marked tensors) and `moe_cache_size` (a device cache for host-resident experts). Check both as prior art before writing an engine.
+
+## Lessons learned (don't repeat these)
+- **Use `--repack 0`** on the oversized model. With repacking on, CPU weights are copied into ordinary memory, so the run swaps (SSD writes and wear) instead of streaming from the mmapped file.
+- **Never use `--no-mmap` or mlock** on a model larger than RAM.
+- **vm_stat Swapins/Swapouts are system-wide.** They mostly show other apps being pushed out of RAM. Count the model's reads from `Pageins` only. The script now does this.
+- **SSD test:** use `F_NOCACHE` (48 on Darwin) and a preallocated buffer with `os.preadv`. Allocating a new buffer per `os.pread` gave 10x-too-low numbers under memory pressure.
+- The script skips big-model runs when free disk is below 4 GB, because swap growth once took free disk down to 1.7 GB.
+- `llama-gguf <file> r n` lists tensor names and sizes but not metadata values. The 32/top-4 expert counts above come from the model's published config.
+- The small model's "first run" speed includes Metal shader compilation (~10 s).
+
+## Step 3 + engine (2026-11-26)
+**Result: `ramgod --mode fetch` runs gpt-oss-20b at 2.6–3.45 tok/s (typically ~3.0), vs 0.82–0.93 for the same llama.cpp setup without the hook: ~3.3x.** The output text is identical (greedy decoding), there's no swap, and prompt processing is ~4x faster (2.5 s vs 11.4 s for 13 tokens).
+
+How it works (`src/ramgod.cpp`, `src/fetcher.cpp`): llama.cpp runs as usual (attention on GPU, experts on CPU from the mmapped file, `--repack 0` equivalent). The eval callback asks for every `ffn_moe_topk-L` tensor. Once a layer has routed, the fetcher `mincore()`s the chosen experts and reads the non-resident parts with 8 threads × 4 MB `pread`s. macOS's unified buffer cache means those reads fill the same pages llama.cpp's mmap uses, so the expert matmul then runs with no page faults.
+
+Measurements:
+- `ramgod bench-fetch`: random whole-expert reads, F_NOCACHE: 1 thread 1.3–2.3 GB/s, **8 threads × 4–8 MB = 4.3–4.4 GB/s**.
+- Per token (fetch mode): ~85 ms compute, ~215–270 ms waiting for expert reads, ~400–550 MB read. **The wait is latency-bound, not bandwidth-bound.** Each layer only misses ~1.5–2 experts (~25 MB) and waits ~9 ms for them (~1.8 GB/s). A config that read 18% fewer bytes waited the same time.
+- I/O thread count (8/16) and chunk size (1/2/4 MB) make no difference.
+- The OS page cache keeps ~2.3–3 GB of experts (~7–9 per layer) resident but chooses badly: only a 35–54% hit rate, vs 64–74% for LFU at N=8 in the simulator.
+
+What didn't work (don't retry as-is):
+- **LFU steering with `madvise(MADV_DONTNEED)`** on evicted experts: no improvement (22–34% hits). macOS evicts single 16 KB pages scattered across experts, so many experts end up partly resident.
+- **Engine-owned anonymous expert cache** (`--mode cache`, `src/expert_cache.cpp`): tensors are redirected into an anonymous region, filled with F_NOCACHE preads, LFU N per layer. It's correct (identical text) and hits the simulated 67–71%, but on 8 GB **macOS compresses and swaps the dirty pages (up to 10 GB swapped out per run)** and evicts the ~1 GB of non-expert weights, so it runs at 0.9–1.5 tok/s. **Lesson: on this machine, cached experts must stay clean file-backed pages that the OS can drop for free.** It might work on a 16 GB+ Mac.
+- **Pinning the LFU set with `mlock` (`--cache N --pin`)**: N=6 reads 15–20% fewer bytes but isn't reliably faster (3-round A/B: 3.27 / 3.14 / 2.64 vs 3.08 / 3.02 / 2.97 tok/s for the OS cache), because the wait is latency-bound. N=8 fails: `mlock` refused 689 times (not enough free RAM to wire; the limit is 6.27 GB).
+- **Next-layer prefetch from routing history** (co-occurrence / previous token): only 12–36% of prefetched experts were used (simulator).
+
+**Benchmark noise:** single runs vary ±25% (mostly whatever else is using RAM, including Claude Code itself). Compare configs with alternating repeated runs, as in `runs/ab-*.json`.
+
+## Step 4: overlap with pre-gating (2026-11-26, done)
+**Current default (`ramgod run` with no flags) = fetch + zero-copy reads + pre-gated prefetch of 4 experts: 2.49 tok/s vs 0.62 for llama.cpp in the same A/B, i.e. 4.0x.** Absolute numbers were lower all afternoon than in the morning (llama.cpp itself 0.62–0.71 vs 0.82–0.93), so compare ratios.
+
+| A/B (median, alternating rounds) | tok/s | MB/token | wait s/token |
+|---|---:|---:|---:|
+| User's clean run, Claude closed (`reports/engine-ab-20261126-161133.md`), before the prefetch fix: llama.cpp / fetch / +zero-copy / +pregate 4 / +zero-copy+pregate 4 | 0.71 / 2.05 / **2.20** / 1.80 / 2.03 | – / 674 / 641 / 827 / 796 | – / .334 / .288 / .232 / .188 |
+| After the fix (`engine-ab-20261126-164337.md`): llama.cpp / zero-copy / **zero-copy + pregate 4** | 0.62 / 2.26 / **2.49** | – / 785 / 877 | – / .302 / .220 |
+| Prefetch width (`engine-ab-20261126-163757.md`): pregate 4 / 5 / 6 | **2.57** / 2.26 / 2.02 | 868 / 1,068 / 1,299 | .210 / .238 / .282 |
+
+- **Pre-gating predictor (`src/pregate.{h,cpp}`):** applies layer L+1's router (`post_attention_norm.weight`, `ffn_gate_inp.weight/bias`, f32 from the GGUF; RMSNorm eps from metadata) to layer L's `ffn_inp-L`. **Recall: 87% of the actual top-4 in the predicted top-4, 95.5% in top-6, 98% in top-8.** The self-check (layer L from itself) is 100%. Cost: ~7 ms/token on the CPU. `--pregate 0` turns it off; `--pregate-dry` measures without prefetching.
+- **The fix that made prefetch pay off:** `prefetch()` only queues a "plan" job. An I/O thread does the `mincore()` and queues the reads. Before that, the model thread spent ~46 ms/token in `mincore` under the fetcher lock, which ate the whole gain. Demand `fetch()` also runs `mincore` outside the lock now. If a demand fetch hits an expert that's still queued for prefetch, its jobs are promoted to the front of the queue.
+- **Prefetch exactly k (=4) experts.** Wider prefetch reads 20–50% more and is slower; the SSD's spare bandwidth isn't free (page-cache churn, kernel time).
+- **Zero-copy reads (`--io advise`, default):** I/O threads call `F_RDADVISE` (on APFS it effectively blocks until the read is done, with no copy to user space), then a 1-byte pread to confirm. That's +7% over pread and cuts kernel CPU. **Prompt-sized requests (> k experts in a layer) use pread**, because `F_RDADVISE` made a 13-token prompt take 8 s instead of 2.9 s.
+- Dead ends: issuing `F_RDADVISE` on the model thread (blocks, 242 ms/token); demand reads via `F_RDADVISE` + `mincore` polling (often didn't finish within 50 ms); `--poll 0` (non-spinning threadpool), no change.
+- Instrumentation: per-token page faults and user/kernel CPU, hook timing, swap-out and compressor MB, `--dump-nodes`.
+- Lesson: `engine_ab.py` used to overwrite `reports/engine-ab.md`. It now writes `reports/engine-ab-<stamp>.md`. The user's clean run was restored from their pasted output.
+
+## Step 5: fairness checks + tuning sweep (2026-11-26 evening)
+**Baselines a reviewer will ask about** (same machine, same prompt):
+- `llama-bench` with **default settings: fails**, "failed to compute graph" (Metal runs out of memory).
+- llama.cpp best config (`-ngl 99 -ncmoe 99 -lm mmap --repack 0`, = `ramgod --mode none`): 0.57–0.93 tok/s depending on the machine's state.
+- + llama.cpp's own `--moe-cache-mib 1024/2048` (GPU cache of CPU experts): **slower**, 0.39 / 0.51 tok/s, with 13–20 GB compressed per run.
+- + `--lazy on`: 0.67 tok/s, within noise. It targets per-layer embeddings, not experts.
+
+**Sweep around the default** (alternating A/B, `reports/engine-ab-*.md`). Nothing beat the default (zero-copy + pregate 4, one layer ahead, 4 CPU threads):
+| Variant | tok/s vs default | Why |
+|---|---|---|
+| I/O threads pre-touch pages in llama.cpp's mapping (`--prefault`) | 2.71 vs 2.78 | adds time to every awaited read |
+| also prefetch L+2 (`--pregate-ahead 2`, 80% recall) | 2.29 vs 2.64 (m2=4); 2.63 vs 2.85 (m2=2) | more bytes → page-cache churn |
+| pin LFU 6/8 per layer with prefetch (mlock now async on I/O threads) | 2.67 / 2.69 vs 2.79 | 17–26% fewer bytes but the same wait |
+| pin 8 + ahead 2 | 2.26–2.46 vs 2.85 | |
+| `-t 3 / 6 / 8` | 2.39 / 2.22 / 1.60 vs 2.65 | 4 = number of P-cores; more threads fight the I/O threads |
+
+**Takeaway:** the wait (~0.19 s/token) no longer tracks bytes read. It's the latency of the ~13% mispredicted experts, plus prefetches that haven't finished within the ~7 ms window. The non-wait ~0.17 s/token is compute plus ~48 graph splits per token. `sample` couldn't attach (no permission), so the split cost is still unmeasured.
+
+Also new: the `chat` command (chat template, gpt-oss reasoning shown dimmed, llama.cpp logs hidden unless `-v`), `--temp/--top-p/--seed`, and the source split into `options`, `engine`, `hook`, `sysstats`.
+
+## Step 6: second model + release prep (2026-11-26 night)
+**Qwen3-30B-A3B-Instruct-2507 Q4_K_M (18.6 GB, unsloth; 48 layers × 128 experts, top-8, 3.06 MB per expert):** works unchanged through the same hook (same graph names; router input `ffn_norm`, no router bias).
+- A/B (`docs/reports/engine-ab-20261126-175752.md`, `-180117.md`): llama.cpp 1.16 tok/s; **ramgod without prefetch 2.57–2.59 (2.2x)**; with prefetch 8/6/4: 2.45–2.49. The predictor's recall is 89.4% top-8, but small experts load fast, so the extra per-layer sync and predictor cost more than they save. **Pregate is now automatic: on when experts are ≥ 8 MB (gpt-oss), off otherwise (Qwen3)**; `--pregate M` overrides.
+- llama.cpp handles Qwen3 better than gpt-oss (1.16 vs ~0.7 tok/s), because 3 MB experts suffer less from 16 KB page faults.
+- **The predictor took 86 ms/token on Qwen3.** It ranked three times per layer (next, self-check, 2-ahead) with a scalar loop. Now only the next layer is ranked unless `--pregate-stats`, and it uses Accelerate `cblas_sgemv`: 9 ms/token. Qwen3 2.12 → 2.51 tok/s.
+
+**Release prep:**
+- Repo restructured to the root (`src/ scripts/ tests/ docs/ data/`) with a `Makefile` (`make`, `make test`, `make trace`), `.gitignore` (build, runs, *.gguf) and `README.md`.
+- `LICENSE` = PolyForm Noncommercial 1.0.0, because the user wants free personal/noncommercial use and no commercial use. Not OSI open source. The Required Notice line needs the user's name and GitHub username.
+- Tests: `tests/test_core.cpp` writes a synthetic 2-layer MoE GGUF and checks expert byte ranges, the predictor math (both norm/bias variants), the fetcher (pread and zero-copy, LFU eviction, prefetch → fetch) and option parsing. `tests/test_sim.py` covers the simulators.
+- New: `ramgod chat`; a warning when a model's graph has no `ffn_moe_topk` tensors; llama.cpp logs hidden unless `-v`.
+
+## Next steps
+1. ~~**Clean baseline.**~~ Done.
+2. ~~**Expert routing trace.**~~ Done.
+3. ~~**Simulate + first engine.**~~ Done, see above.
+4. ~~**Overlap I/O with compute.**~~ Done (pre-gate 4 is the default).
+   Remaining per-token budget at ~2.5 tok/s (~0.4 s): ~0.22 s waiting for reads, the rest compute + overhead. Ideas, in order:
+   - Prefetch two layers ahead as well (lower recall, more time to hide the read).
+   - Cut the ~45–50k soft page faults per token on llama.cpp's mapping (~800 MB of 16 KB faults). Remapping or touching freshly read experts in bulk from the I/O threads might help.
+   - Only ~1.8 of 4.3 GB/s is used during bursts: try more I/O threads/QD for prefetch only, and smaller chunks for demand reads.
+   - Re-run the user's clean A/B (`python3 scripts/engine_ab.py --model ~/models/gpt-oss-20b-Q4_K_M.gguf --rounds 3`, Claude closed) to get the headline number for the current default.
+5. Measure the compute floor directly. ~85 ms/token is inferred from total − wait.
+6. Make the cache-hit accounting partial-aware: the hit rate counts only fully resident experts, while a 16 KB boundary page missing is nearly free.
+7. Prior art to compare: this llama.cpp build's `--lazy-mode on` and `moe_cache_size`.
+8. Later: a larger-RAM-budget mode (anonymous cache) for 16 GB+ Macs, and a long-prompt path (op_offload is disabled in cache mode).
+
+## Constraints from the user's CLAUDE.md
+Keep files under 500 lines. Don't create files in the project root. Don't create docs unless asked (this handoff was requested).
