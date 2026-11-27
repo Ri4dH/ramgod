@@ -44,6 +44,7 @@ struct FetchStats {
 struct FetchConfig {
     int threads = 4;
     uint64_t chunk_bytes = 4ull << 20;   // max bytes per pread
+    uint64_t demand_chunk_bytes = 0;     // smaller pieces for reads the model is waiting on (0 = chunk_bytes)
     uint64_t merge_gap = 256ull << 10;   // read through resident gaps smaller than this
     bool check_resident = true;          // mincore() before reading
     int cache_per_layer = 0;             // LFU-steer the page cache to N experts per layer (0 = OS decides)
@@ -107,7 +108,7 @@ public:
     };
 private:
     // Splits the non-resident parts of an expert into jobs. Returns an empty list if all resident.
-    std::vector<Job> plan(int layer, int expert, const std::shared_ptr<Batch> & b);
+    std::vector<Job> plan(int layer, int expert, const std::shared_ptr<Batch> & b, uint64_t chunk = 0);
     void enqueue(std::vector<Job> & jobs, bool urgent);
     void worker();
     void finish(const std::shared_ptr<Batch> & b);

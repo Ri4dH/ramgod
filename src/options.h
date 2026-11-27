@@ -36,6 +36,7 @@ struct Opts {
     int pregate_m = -1;              // -1 = the model's top-k (4 for gpt-oss, 8 for qwen3moe)
     bool pregate_dry = false;
     bool pregate_stats = false;      // score the self-check and 2-ahead predictions too
+    int demand_chunk_kb = 0;         // read size for demand reads (0 = --chunk-mb)
     bool prefetch_first = false;     // old order of reads at each layer (A/B only)
     bool two_sync = false;           // old behaviour: a separate graph stop for ffn_inp (A/B only)
 

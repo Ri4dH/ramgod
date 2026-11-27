@@ -80,13 +80,14 @@ double Fetcher::resident_fraction(int layer, int expert) {
     return pages ? (double) resident / pages : 0.0;
 }
 
-std::vector<Fetcher::Job> Fetcher::plan(int layer, int expert, const std::shared_ptr<Batch> & b) {
+std::vector<Fetcher::Job> Fetcher::plan(int layer, int expert, const std::shared_ptr<Batch> & b, uint64_t chunk) {
+    if (chunk == 0 || chunk > cfg_.chunk_bytes) chunk = cfg_.chunk_bytes;
     std::vector<Job> jobs;
     thread_local std::vector<uint8_t> vec_;   // mincore output; plan() needs no lock
     // Split a range into equal pieces of at most chunk_bytes (page-aligned), so a burst spreads evenly
     // over the I/O threads instead of leaving a small tail piece (4.4 MB -> 3 x 1.5 MB, not 4 + 0.4).
     auto emit = [&](uint64_t a, uint64_t end) {
-        const uint64_t len = end - a, n = (len + cfg_.chunk_bytes - 1) / cfg_.chunk_bytes;
+        const uint64_t len = end - a, n = (len + chunk - 1) / chunk;
         const uint64_t piece = std::max<uint64_t>(page_, (len / n + page_ - 1) / page_ * page_);
         for (uint64_t o = a; o < end; o += piece) jobs.push_back({o, std::min(piece, end - o), b, Job::read, cfg_.zero_copy});
     };
@@ -210,9 +211,11 @@ std::shared_ptr<Fetcher::Ticket> Fetcher::fetch_begin(int layer, const int32_t *
         auto b = std::make_shared<Batch>();
         b->layer = layer; b->expert = e;
         b->urgent = true;
-        planned.emplace_back(b, plan(layer, e, b));
-        // big batches (a prompt needs most experts of every layer) read faster with pread
-        if (n > map_.n_expert_used) for (auto & j : planned.back().second) j.zero_copy = false;
+        // the model waits on these: smaller pieces spread one expert over all I/O threads. Big batches
+        // (a prompt needs most experts of every layer) keep large pieces and read faster with pread.
+        const bool prompt = n > map_.n_expert_used;
+        planned.emplace_back(b, plan(layer, e, b, prompt ? 0 : cfg_.demand_chunk_bytes));
+        if (prompt) for (auto & j : planned.back().second) j.zero_copy = false;
     }
     {
         std::lock_guard<std::mutex> lk(mu_);

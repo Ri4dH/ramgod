@@ -215,6 +215,11 @@ Findings (gpt-oss-20b):
 - **The user's clean A/B of this default (Claude closed; `reports/engine-ab-20261127-121259.md`, `-121930.md`, raw runs in `reports/ab-20261127-121*/`): gpt-oss llama.cpp 0.72 vs ramgod 3.66 tok/s (5.1x); Qwen3 1.12 vs 3.54 (3.2x).** README updated. gpt-oss runs swapped out 9–77 MB system-wide (the 1.9 GB pinned set pushes other apps' memory); Qwen3 0.
 - Qwen3 A/B (`reports/engine-ab-20261127-015600.md`): no pin 3.34, **auto pin (14/layer) 3.47 tok/s**, 441 → 369 MB/token, won 2 of 3 rounds, no swap.
 
+## Step 11: checked against colibri; nothing new beat the default (2026-11-27)
+- **colibri** (github.com/JustVugg/colibri, same idea: stream MoE experts from disk through a cache) on this Mac, same Qwen3-30B-A3B Q4_K_M GGUF (its `link` import), same prompt, 48 tokens, alternated: colibri at its best setting (8 cached experts/layer) 1.66 tok/s decode, 7.1–7.5 s prompt; **ramgod 3.39–3.53 tok/s, 3.2 s prompt (~2x)**. colibri's cache is anonymous memory: caps 16 / 24 / 32 gave 0.91 / 0.78 / 0.39 tok/s with swap growing to 3.2 GB, the same trap as our step-3 anonymous cache. Its Metal graph doesn't cover `qwen3moe`; it has no gpt-oss support. Its other tricks (contiguous expert copy, cache-aware routing, multi-SSD mirrors, speculative drafting) need disk/hardware we don't have or change the output.
+- A/B `reports/engine-ab-20261127-124338.md` (gpt-oss, Claude open): **default 3.99**; demand reads split into 1 MB / 512 KB pieces (`--demand-chunk-kb`, new, off) 3.86 / 3.90; `--pregate 5` 3.64 (+12% bytes); `--pregate-ahead 2 --pregate-m2 2` 3.86. With pinning, wider or earlier prefetch still doesn't pay.
+- Where a token goes now (gpt-oss, ~0.25 s): compute ~0.10 s (4.2 ms/layer, floor 4.0), wait ~0.145 s. ~490 MB/token at ~2.7 GB/s is ~0.18 s of SSD time, so even perfect overlap tops out near 5 tok/s on this machine. Beyond that: fewer bytes (more RAM for the pinned set) or faster compute (experts on the GPU).
+
 ## Next steps
 1. ~~**Clean baseline.**~~ Done.
 2. ~~**Expert routing trace.**~~ Done.

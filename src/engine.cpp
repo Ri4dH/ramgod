@@ -19,6 +19,7 @@ bool Engine::open(int n_ctx, std::string & err) {
         FetchConfig fc;
         fc.threads = o.io_threads;
         fc.chunk_bytes = (uint64_t) o.chunk_mb << 20;
+        fc.demand_chunk_bytes = (uint64_t) o.demand_chunk_kb << 10;
         fc.cache_per_layer = o.cache;
         fc.pin = o.pin;
         if (o.cache <= 0 && o.pin_gb != 0) {   // default: pin an LFU set sized to a share of RAM

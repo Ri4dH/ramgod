@@ -98,6 +98,7 @@ Opts parse_options(int argc, char ** argv) {
         else if (s == "--pregate-stats") o.pregate_stats = true;
         else if (s == "--two-sync") o.two_sync = true;
         else if (s == "--prefetch-first") o.prefetch_first = true;
+        else if (s == "--demand-chunk-kb") o.demand_chunk_kb = inext();
         else if (s == "--io") {
             const std::string v = next();
             if (v != "advise" && v != "pread") usage();
