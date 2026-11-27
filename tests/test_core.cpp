@@ -136,6 +136,23 @@ static void test_fetcher(const std::string & path) {
         CHECK(s.experts_requested == 6);
         CHECK(s.experts_evicted == 1);
     }
+    // cancellation: prefetches of layer 1 that the layer doesn't pick are dropped, and a cancelled
+    // expert can still be fetched later
+    FetchConfig fc;
+    fc.threads = 1;
+    fc.chunk_bytes = 1024;
+    fc.check_resident = false;   // always read, so there is queued work to cancel
+    Fetcher f(m, fc);
+    CHECK(f.open(err));
+    const int32_t guess[3] = {0, 1, 2}, pick[1] = {3}, later[1] = {1};
+    f.prefetch(1, guess, 3);
+    f.fetch(1, pick, 1);
+    FetchStats s = f.stats();
+    CHECK(s.experts_cancelled + s.experts_prefetched >= 3 && s.experts_cancelled <= 3);
+    f.fetch(1, later, 1);
+    s = f.stats();
+    CHECK(s.experts_requested == 2);
+    CHECK(s.bytes_read >= 2 * m.expert_bytes(1, 3));   // both demanded experts were really read
 }
 
 static void test_options() {
@@ -144,7 +161,7 @@ static void test_options() {
     CHECK(o.cmd == "run" && o.model == "x.gguf" && o.mode == Mode::none && !o.pregate && o.n_gen == 7 && !o.io_advise);
     const char * argv2[] = {"ramgod", "chat", "-m", "y.gguf"};
     const Opts d = parse_options(4, (char **) argv2);
-    CHECK(d.mode == Mode::fetch && d.pregate && d.pregate_m == -1 && d.io_advise && !d.prefault);
+    CHECK(d.mode == Mode::fetch && d.pregate && d.pregate_m == -1 && d.io_advise && d.prefault && d.cancel);
 }
 
 int main() {

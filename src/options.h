@@ -20,7 +20,10 @@ struct Opts {
     // fetcher
     int io_threads = 8, chunk_mb = 4;
     bool io_advise = true;           // zero-copy reads (A/B: +7%)
-    bool prefault = false;           // toucher threads pre-map read pages in llama.cpp's mapping
+    bool prefault = true;            // toucher threads pre-map read pages in llama.cpp's mapping
+    int touch_threads = 2;
+    int touch_passes = 2;            // --prefault: touches per page
+    bool cancel = true;              // drop unread mispredicted prefetches (--no-cancel for A/B)
     int pregate_ahead = 1;           // also prefetch for layer L+2 when 2
     int pregate_m2 = 2;              // experts prefetched for layer L+2 (most confident first)
     int cache = 0;                   // LFU set of N experts per layer (fetch: steering, cache: owned RAM)

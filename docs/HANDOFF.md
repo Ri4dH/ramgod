@@ -194,6 +194,17 @@ Findings (gpt-oss-20b):
 - llama.cpp's `--moe-cache-mib 512` combined with ramgod: 1.62 vs 2.3+ tok/s, slower.
 - Also new: `make BIN=build/ramgod-exp` builds an experimental binary without touching the one a benchmark uses. Lesson learned: rebuilding `build/ramgod` mid-A/B corrupts the A/B.
 
+## Step 9: prefault twice, cancel wrong guesses, honest SSD ceiling (2026-11-27)
+- **The user's clean A/B of one-pass prefault (`reports/engine-ab-20261127-003154.md`):** llama.cpp 0.67, default 2.54, `--prefault` 2.68 tok/s (+5%, won 2 of 3). Not the +22% the paired runs under memory pressure showed.
+- **Why only +5%: on Apple Silicon a freshly read page faults twice.** Microbenchmark on a fresh mapping of resident file pages: the first touch is a counted soft fault (~1 µs/page), the second an *uncounted* one (~0.7 µs/page, presumably the arm64 access-flag fault), the third is free (0.007 µs). `mlock`+`munlock` and `madvise(MADV_WILLNEED)` behave the same as one touch. One-pass prefault left the second fault on the compute threads.
+- **Fix: the toucher threads touch each page twice (`--touch-passes 2`, now the default together with prefault).** A/B `reports/engine-ab-20261127-010355.md`: no prefault 2.74 tok/s at 6.40 ms/layer compute; one pass 2.78 at 4.89; **two passes 2.91 at 4.42 ms/layer** (floor: 4.0). Two passes beat no prefault in all 3 rounds. Cost: read wait rose 0.200 → 0.223 s/token (touchers contend with the reads).
+- Toucher threads 1 / 2 / 4: 2.85 / 2.85 / 2.78 tok/s (`reports/engine-ab-20261127-010913.md`), so 2 stays.
+- **Qwen3-30B-A3B (`reports/engine-ab-20261127-011350.md`, Claude open): llama.cpp 0.97, no prefault 2.92, default (two-pass prefault) 3.15 tok/s = 3.2x.** Compute 2.34 → 1.91 ms/layer.
+- **Cancel mispredicted prefetches** (default; `--no-cancel` for A/B): when a layer's real experts are known, unread jobs of its other prefetched experts are dropped. Only ~3.6 experts / 15 MB per token are caught; most wrong guesses are already read by then. Harmless, small.
+- **The page cache, not the SSD, caps the read rate.** `bench-fetch`'s advise column used to count ranges already in RAM; it now skips them. Honest numbers: **F_NOCACHE pread 4.0–4.2 GB/s, reads into the page cache (F_RDADVISE) 3.0–3.2 GB/s** (8 GB machine, memory full, so every new page needs an eviction). ramgod reaches 2.8–2.9 GB/s while busy, with 7.1 reads in flight on average (new stat; 16 I/O threads: 12.7 in flight, same GB/s; `-t 3`: same GB/s). Read tuning is done; the I/O lever left is reading fewer bytes.
+- llama.cpp's own allocations are small (Metal compute 147 MB, KV 12 MB), so there's no RAM to win back for cache there.
+- `engine_ab.py` accepts ad-hoc configs (`"default --flag ..."`) and reports compute ms/layer.
+
 ## Next steps
 1. ~~**Clean baseline.**~~ Done.
 2. ~~**Expert routing trace.**~~ Done.

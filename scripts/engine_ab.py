@@ -50,7 +50,16 @@ CONFIGS["default --two-sync"] = ["--two-sync"]
 CONFIGS["default --chunk-mb 3"] = ["--chunk-mb", "3"]
 CONFIGS["default --prefault"] = ["--prefault"]
 CONFIGS["llama.cpp + lazy on"] = ["--mode", "none", "--lazy", "on"]
-DEFAULT = ["llama.cpp (no hook)", "fetch + zero-copy", "fetch + zero-copy + pregate 4 (default)"]
+DEFAULT = ["llama.cpp (no hook)", "default"]
+
+
+def config_args(name: str) -> list[str]:
+    """A known config, or "default <ramgod flags...>" for an ad-hoc one."""
+    if name in CONFIGS:
+        return CONFIGS[name]
+    if name.startswith("default "):
+        return name.split()[1:]
+    raise SystemExit(f"unknown config {name!r}; known: {', '.join(CONFIGS)} (or 'default <flags>')")
 
 
 def run(model: str, name: str, args: list[str], n_gen: int, out: Path) -> dict | None:
@@ -61,7 +70,7 @@ def run(model: str, name: str, args: list[str], n_gen: int, out: Path) -> dict |
         return None
     d = json.loads(out.read_text())
     print(f"  {name:32s} {d['steady_tok_s']:5.2f} tok/s  {d['fetch_mb_per_token']:6.0f} MB/tok  "
-          f"wait {d['fetch_wait_s_per_token']:.3f} s  swap-out {d['swapout_mb']:.0f} MB", flush=True)
+          f"wait {d['fetch_wait_s_per_token']:.3f} s  compute {d.get('between_ms_per_layer', 0):.2f} ms/layer  swap-out {d['swapout_mb']:.0f} MB", flush=True)
     return d
 
 
@@ -75,6 +84,8 @@ def main() -> int:
     if not BIN.exists():
         raise SystemExit(f"{BIN} not found: build it with make")
     names = a.only.split(",") if a.only else DEFAULT
+    for n in names:
+        config_args(n)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     outdir = ROOT / "runs" / f"ab-{stamp}"
     outdir.mkdir(parents=True, exist_ok=True)
@@ -82,20 +93,20 @@ def main() -> int:
     for r in range(1, a.rounds + 1):
         print(f"round {r}/{a.rounds}")
         for i, name in enumerate(names):
-            d = run(a.model, name, CONFIGS[name], a.n_gen, outdir / f"r{r}-{i}.json")
+            d = run(a.model, name, config_args(name), a.n_gen, outdir / f"r{r}-{i}.json")
             if d:
                 results[name].append(d)
 
     med = lambda xs: statistics.median(xs) if xs else float("nan")  # noqa: E731
     lines = [f"# ramgod A/B ({stamp}, {a.rounds} rounds, {a.n_gen} tokens, median)", "",
-             "| Config | tok/s | min–max | Expert MB read / token | Wait s / token | Swap-out MB |",
-             "|---|---:|---:|---:|---:|---:|"]
+             "| Config | tok/s | min–max | Expert MB read / token | Wait s / token | Compute ms / layer | Swap-out MB |",
+             "|---|---:|---:|---:|---:|---:|---:|"]
     for name in names:
         rs = results[name]
         tps = [d["steady_tok_s"] for d in rs]
         lines.append(f"| {name} | {med(tps):.2f} | {min(tps, default=0):.2f}–{max(tps, default=0):.2f} | "
                      f"{med([d['fetch_mb_per_token'] for d in rs]):.0f} | {med([d['fetch_wait_s_per_token'] for d in rs]):.3f} | "
-                     f"{med([d['swapout_mb'] for d in rs]):.0f} |")
+                     f"{med([d.get('between_ms_per_layer', 0) for d in rs]):.2f} | {med([d['swapout_mb'] for d in rs]):.0f} |")
     text = "\n".join(lines) + "\n"
     print("\n" + text)
     report = ROOT / "docs" / "reports" / f"engine-ab-{stamp}.md"

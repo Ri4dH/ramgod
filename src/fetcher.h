@@ -28,11 +28,14 @@ struct FetchStats {
     uint64_t experts_waited = 0;      // already being prefetched when fetch() asked
     uint64_t experts_prefetched = 0;  // queued by prefetch()
     uint64_t experts_evicted = 0;     // dropped from the LFU set
+    uint64_t experts_cancelled = 0;   // prefetched but not picked by the layer: unread work dropped
+    uint64_t bytes_cancelled = 0;     // queued reads skipped because of that
     uint64_t pin_failures = 0;        // mlock() calls that failed
     uint64_t bytes_read = 0;          // read from SSD by the workers
     uint64_t chunks = 0;
     double wait_s = 0;                // time fetch() spent blocked
     double io_busy_s = 0;             // time with at least one read in flight
+    double io_qd_s = 0;               // integral of reads in flight over time (/ io_busy_s = mean queue depth)
 };
 
 struct FetchConfig {
@@ -45,6 +48,8 @@ struct FetchConfig {
     bool zero_copy = false;              // workers read with F_RDADVISE (no copy to user space) instead of pread
     bool prefault = true;                // touch read pages through llama.cpp's mapping (see set_model_base)
     int touch_threads = 2;               // threads doing that touching
+    int touch_passes = 2;                // touches per page (see toucher())
+    bool cancel = true;                  // drop a layer's unread mispredicted prefetches once its real experts are known
 };
 
 class Fetcher {
@@ -72,6 +77,7 @@ private:
         std::condition_variable cv;
         bool done = false;
         std::atomic<bool> urgent{false};   // a fetch() is waiting on it
+        bool cancelled = false;            // mispredicted prefetch: workers skip its unread jobs (guarded by mu_)
         int layer = -1, expert = -1;
     };
     struct Job {
@@ -89,6 +95,7 @@ private:
     void worker();
     void finish(const std::shared_ptr<Batch> & b);
     void promote(const std::shared_ptr<Batch> & b);
+    void cancel_unpicked(int layer, const int32_t * experts, int n);
 
     const ExpertMap & map_;
     FetchConfig cfg_;
@@ -120,7 +127,7 @@ private:
     std::vector<int> n_admitted_;
     uint64_t tick_ = 0;
     int reading_ = 0;
-    std::chrono::steady_clock::time_point busy_since_;
+    std::chrono::steady_clock::time_point busy_since_, qd_since_;
 };
 
 // Raw SSD read rate for whole experts read at random, page cache bypassed (F_NOCACHE).

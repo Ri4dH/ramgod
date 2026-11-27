@@ -43,7 +43,9 @@ const char * mode_name(Mode m) {
         "  --io-threads N       I/O threads (default 8)\n"
         "  --chunk-mb N         read size (default 4)\n"
         "  --cache N [--pin]    keep an LFU set of N experts per layer (pin: mlock it)\n"
-        "  --prefault           pre-touch read pages from the I/O threads (no gain measured)\n"
+        "  --no-prefault        don't pre-map freshly read pages into llama.cpp's mapping (default: on,\n"
+        "                       --touch-threads N (2), --touch-passes N (2))\n"
+        "  --no-cancel          keep reading mispredicted prefetches (A/B only)\n"
         "  --pregate-ahead 1|2  also predict + prefetch layer L+2 from layer L (default 1)\n"
         "  --pregate-m2 M       experts prefetched for layer L+2 (default 2)\n\n"
         "llama.cpp knobs:\n"
@@ -105,6 +107,9 @@ Opts parse_options(int argc, char ** argv) {
         else if (s == "--pin") o.pin = true;
         else if (s == "--prefault") o.prefault = true;
         else if (s == "--no-prefault") o.prefault = false;
+        else if (s == "--no-cancel") o.cancel = false;
+        else if (s == "--touch-passes") o.touch_passes = inext();
+        else if (s == "--touch-threads") o.touch_threads = inext();
         else if (s == "--pregate-ahead") o.pregate_ahead = inext();
         else if (s == "--pregate-m2") o.pregate_m2 = inext();
         else if (s == "--poll") o.poll = inext();

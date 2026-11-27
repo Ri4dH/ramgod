@@ -22,6 +22,9 @@ bool Engine::open(int n_ctx, std::string & err) {
         fc.pin = o.pin;
         fc.zero_copy = o.io_advise;
         fc.prefault = o.prefault;
+        fc.cancel = o.cancel;
+        fc.touch_passes = o.touch_passes;
+        fc.touch_threads = o.touch_threads;
         fetcher = std::make_unique<Fetcher>(map, fc);
         if (!fetcher->open(err)) return false;
     }

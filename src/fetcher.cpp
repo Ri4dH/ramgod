@@ -180,6 +180,7 @@ void Fetcher::fetch(int layer, const int32_t * experts, int n) {
     {
         std::lock_guard<std::mutex> lk(mu_);
         pin_now = steer(layer, experts, n);
+        if (cfg_.cancel) cancel_unpicked(layer, experts, n);
         for (int i = 0; i < n; i++) {
             const int e = experts[i];
             if (e < 0 || e >= map_.n_expert) continue;
@@ -243,6 +244,20 @@ void Fetcher::promote(const std::shared_ptr<Batch> & b) {
     enqueue(mine, true);
 }
 
+// The layer's real experts are known: prefetches for any other expert of this layer were wrong
+// guesses. Their reads that haven't started are dropped, so the SSD goes straight to useful work
+// (the next layer's prefetch). Reads already in flight finish. Caller holds mu_.
+void Fetcher::cancel_unpicked(int layer, const int32_t * experts, int n) {
+    const size_t base = (size_t) layer * map_.n_expert;
+    for (int x = 0; x < map_.n_expert; x++) {
+        auto & pend = pending_[base + x];
+        if (!pend || pend->urgent || std::find(experts, experts + n, x) != experts + n) continue;
+        pend->cancelled = true;
+        pend = nullptr;   // a later fetch of this expert starts fresh
+        stats_.experts_cancelled++;
+    }
+}
+
 // Queues a planning job per expert; an I/O thread checks residency and queues the reads, so the
 // caller (the model's thread) never blocks on mincore() or I/O.
 void Fetcher::prefetch(int layer, const int32_t * experts, int n) {
@@ -280,12 +295,19 @@ void Fetcher::worker() {
     std::vector<uint8_t> buf(cfg_.chunk_bytes);
     for (;;) {
         Job job;
+        bool skip = false;
         {
             std::unique_lock<std::mutex> lk(mu_);
             cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
             if (stop_) return;
             job = queue_.front();
             queue_.pop_front();
+            skip = job.batch && job.batch->cancelled;
+            if (skip && job.kind == Job::read) stats_.bytes_cancelled += job.bytes;
+        }
+        if (skip) {   // a cancelled prefetch: complete the job without reading
+            if (--job.batch->remaining == 0) finish(job.batch);
+            continue;
         }
         if (job.kind == Job::pin || job.kind == Job::unpin) {
             uint64_t failed = 0;
@@ -300,16 +322,23 @@ void Fetcher::worker() {
             if (jobs.empty()) { finish(job.batch); continue; }
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                stats_.experts_prefetched++;
-                job.batch->remaining = (int) jobs.size();
-                enqueue(jobs, job.batch->urgent);
+                if (job.batch->cancelled) jobs.clear();   // cancelled while planning
+                else {
+                    stats_.experts_prefetched++;
+                    job.batch->remaining = (int) jobs.size();
+                    enqueue(jobs, job.batch->urgent);
+                }
             }
+            if (jobs.empty()) { finish(job.batch); continue; }
             cv_.notify_all();
             continue;
         }
         {   // SSD-busy accounting: time during which at least one read is in flight
             std::lock_guard<std::mutex> lk(mu_);
-            if (reading_++ == 0) busy_since_ = Clock::now();
+            const auto now = Clock::now();
+            if (reading_ > 0) stats_.io_qd_s += reading_ * std::chrono::duration<double>(now - qd_since_).count();
+            qd_since_ = now;
+            if (reading_++ == 0) busy_since_ = now;
         }
         bool ok;
         if (job.zero_copy) {
@@ -325,7 +354,10 @@ void Fetcher::worker() {
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (ok) { stats_.bytes_read += job.bytes; stats_.chunks++; }
-            if (--reading_ == 0) stats_.io_busy_s += seconds_since(busy_since_);
+            const auto now = Clock::now();
+            stats_.io_qd_s += reading_ * std::chrono::duration<double>(now - qd_since_).count();
+            qd_since_ = now;
+            if (--reading_ == 0) stats_.io_busy_s += std::chrono::duration<double>(now - busy_since_).count();
         }
         if (--job.batch->remaining == 0) finish(job.batch);
         // After signalling completion, hand the freshly read range to the toucher threads: they touch each
@@ -349,10 +381,14 @@ void Fetcher::toucher() {
             r = touch_q_.front();
             touch_q_.pop_front();
         }
+        // Two passes: on Apple Silicon the first touch of a resident file page takes a (counted) soft
+        // fault and the second a cheaper uncounted one (~0.7 us/page, measured); only then is the page
+        // fully mapped. One pass left that second cost on the compute threads.
         const uint8_t * base = model_base_.load(std::memory_order_acquire);
         uint64_t sum = 0;
-        for (uint64_t o = (r.first + page_ - 1) / page_ * page_; o < r.first + r.second; o += page_)
-            sum += *(const volatile uint8_t *) (base + o);
+        for (int pass = 0; pass < cfg_.touch_passes; pass++)
+            for (uint64_t o = (r.first + page_ - 1) / page_ * page_; o < r.first + r.second; o += page_)
+                sum += *(const volatile uint8_t *) (base + o);
         touch_sink_ += sum;
     }
 }
@@ -366,6 +402,27 @@ double bench_expert_reads(const ExpertMap & map, int threads, uint64_t chunk_byt
     std::atomic<uint64_t> total{0};
     std::atomic<bool> stop{false};
     std::vector<std::thread> ts;
+    // advise reads land in the page cache, so later picks can hit ranges that are already resident and
+    // cost no I/O: count only chunks whose pages were all missing (mincore on a private mapping)
+    const size_t page = (size_t) getpagesize();
+    const uint8_t * probe = nullptr;
+    if (advise) {
+        const int pfd = ::open(map.path.c_str(), O_RDONLY);
+        if (pfd >= 0) {
+            void * p = mmap(nullptr, map.file_bytes, PROT_READ, MAP_SHARED, pfd, 0);
+            if (p != MAP_FAILED) probe = (const uint8_t *) p;
+            close(pfd);
+        }
+    }
+    auto all_missing = [&](uint64_t off, uint64_t n) {
+        if (!probe) return true;
+        const uint64_t a = (off + page - 1) / page * page, b = (off + n) / page * page;
+        if (b <= a) return false;
+        std::vector<char> v((b - a) / page);
+        if (mincore((void *) (probe + a), b - a, v.data()) != 0) return true;
+        for (char c : v) if (c & MINCORE_INCORE) return false;
+        return true;
+    };
     for (int t = 0; t < threads; t++) {
         ts.emplace_back([&, t] {
             const int fd = ::open(map.path.c_str(), O_RDONLY);
@@ -378,9 +435,11 @@ double bench_expert_reads(const ExpertMap & map, int threads, uint64_t chunk_byt
                 for (const auto & r : map.slices[l][e]) {
                     for (uint64_t o = 0; o < r.bytes && !stop; o += chunk_bytes) {
                         const uint64_t n = std::min(chunk_bytes, r.bytes - o);
-                        if (advise) {   // same path as the engine's zero-copy reads
+                        if (advise) {   // same path as the engine's zero-copy reads, into the page cache
+                            if (!all_missing(r.offset + o, n)) continue;
                             radvisory ra{(off_t) (r.offset + o), (int) n};
-                            if (fcntl(fd, F_RDADVISE, &ra) == 0) total += n;
+                            uint8_t byte;
+                            if (fcntl(fd, F_RDADVISE, &ra) == 0 && pread(fd, &byte, 1, (off_t) (r.offset + o + n - 1)) == 1) total += n;
                         } else if (pread_full(fd, buf.data(), n, r.offset + o)) {
                             total += n;
                         }
@@ -394,5 +453,7 @@ double bench_expert_reads(const ExpertMap & map, int threads, uint64_t chunk_byt
     std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
     stop = true;
     for (auto & t : ts) t.join();
-    return total / seconds_since(t0) / 1e9;
+    const double gbs = total / seconds_since(t0) / 1e9;
+    if (probe) munmap((void *) probe, map.file_bytes);
+    return gbs;
 }

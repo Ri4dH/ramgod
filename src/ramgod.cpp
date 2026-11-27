@@ -102,7 +102,8 @@ static void quiet_log(ggml_log_level level, const char * text, void *) {
 
 // ---------------------------------------------------------------- bench-fetch
 static int cmd_bench_fetch(const Opts & o, const ExpertMap & m) {
-    printf("expert = %.2f MB in %zu slices; random experts, page cache bypassed, %.0f s per config\n",
+    printf("expert = %.2f MB in %zu slices; random experts, %.0f s per config\n"
+           "pread: F_NOCACHE, page cache bypassed; advise: F_RDADVISE into the page cache, only ranges not already in RAM\n",
            m.expert_bytes(0, 0) / 1e6, m.slices[0][0].size(), o.bench_s);
     printf("%8s %10s %12s %12s\n", "threads", "chunk", "pread GB/s", "advise GB/s");
     for (uint64_t chunk : {1ull << 20, 2ull << 20, 4ull << 20})
@@ -152,12 +153,14 @@ static void report(const Opts & o, Engine & e, const std::vector<std::string> & 
     fprintf(stderr, "   pageins %.0f MB/token | during generation: swap out %.0f MB, compressed %.0f MB (system-wide)\n",
             pagein_mb, swapout_mb, compress_mb);
     if (e.fetcher || e.cache)
-        fprintf(stderr, "   SSD busy %.3f s/token (%.0f%% of the token, %.2f GB/s while busy)\n", (f2.io_busy_s - f1.io_busy_s) / nt,
+        fprintf(stderr, "   SSD busy %.3f s/token (%.0f%% of the token, %.2f GB/s while busy, %.1f reads in flight on average)\n", (f2.io_busy_s - f1.io_busy_s) / nt,
                 tps ? 100.0 * (f2.io_busy_s - f1.io_busy_s) / nt * tps : 0.0,
-                f2.io_busy_s > f1.io_busy_s ? (f2.bytes_read - f1.bytes_read) / 1e9 / (f2.io_busy_s - f1.io_busy_s) : 0.0);
+                f2.io_busy_s > f1.io_busy_s ? (f2.bytes_read - f1.bytes_read) / 1e9 / (f2.io_busy_s - f1.io_busy_s) : 0.0,
+                f2.io_busy_s > f1.io_busy_s ? (f2.io_qd_s - f1.io_qd_s) / (f2.io_busy_s - f1.io_busy_s) : 0.0);
     if (e.fetcher || e.cache)
-        fprintf(stderr, "   fetch: %.0f MB/token read, %.3f s/token waiting, expert hit rate %.1f%%, %llu prefetched, prefault %s\n",
-                fetch_mb, wait, hit * 100, (unsigned long long) (f2.experts_prefetched - f1.experts_prefetched),
+        fprintf(stderr, "   fetch: %.0f MB/token read, %.3f s/token waiting, expert hit rate %.1f%%, %.1f prefetched + %.1f cancelled/token (%.0f MB/token not read), prefault %s\n",
+                fetch_mb, wait, hit * 100, (f2.experts_prefetched - f1.experts_prefetched) / nt, (f2.experts_cancelled - f1.experts_cancelled) / nt,
+                (f2.bytes_cancelled - f1.bytes_cancelled) / 1e6 / nt,
                 !e.fetcher ? "n/a" : !o.prefault ? "off" : e.fetcher->has_model_base() ? "on" : "on but llama.cpp mapping not found");
     if (h.pg) {
         auto pct = [](uint64_t a, uint64_t b) { return b ? 100.0 * a / b : 0.0; };
@@ -183,10 +186,12 @@ static void report(const Opts & o, Engine & e, const std::vector<std::string> & 
     j << "{\"mode\": \"" << mode_name(o.mode) << "\", \"io\": \"" << (o.io_advise ? "advise" : "pread") << "\""
       << ", \"pregate\": " << (e.hook.pg ? e.hook.pg_m : 0) << ", \"pregate_ahead\": " << o.pregate_ahead << ", \"io_threads\": " << o.io_threads
       << ", \"chunk_mb\": " << o.chunk_mb << ", \"cache_per_layer\": " << o.cache << ", \"pin\": " << (o.pin ? "true" : "false")
-      << ", \"prefault\": " << (o.prefault ? "true" : "false") << ", \"moe_cache_mib\": " << o.moe_cache_mib << ", \"lazy\": " << o.lazy << ", \"threads\": " << e.cparams.n_threads
+      << ", \"prefault\": " << (o.prefault ? "true" : "false") << ", \"cancel\": " << (o.cancel ? "true" : "false") << ", \"moe_cache_mib\": " << o.moe_cache_mib << ", \"lazy\": " << o.lazy << ", \"threads\": " << e.cparams.n_threads
       << ", \"load_s\": " << e.load_s << ", \"prompt_tokens\": " << n_prompt << ", \"prefill_s\": " << prefill_s
       << ", \"tokens\": " << tok_s.size() << ", \"steady_tok_s\": " << tps << ", \"pagein_mb_per_token\": " << pagein_mb
       << ", \"fetch_mb_per_token\": " << fetch_mb << ", \"fetch_wait_s_per_token\": " << wait << ", \"io_busy_s_per_token\": " << (f2.io_busy_s - f1.io_busy_s) / nt << ", \"expert_hit_rate\": " << hit
+      << ", \"cancelled_per_token\": " << (f2.experts_cancelled - f1.experts_cancelled) / nt << ", \"cancelled_mb_per_token\": " << (f2.bytes_cancelled - f1.bytes_cancelled) / 1e6 / nt
+      << ", \"between_ms_per_layer\": " << h.t_between / nt / (e.map.n_layer - 1) * 1e3 << ", \"io_qd\": " << (f2.io_busy_s > f1.io_busy_s ? (f2.io_qd_s - f1.io_qd_s) / (f2.io_busy_s - f1.io_busy_s) : 0.0)
       << ", \"faults_per_token\": " << faults << ", \"user_s_per_token\": " << user << ", \"sys_s_per_token\": " << sys
       << ", \"swapout_mb\": " << swapout_mb << ", \"compressed_mb\": " << compress_mb << ", \"token_s\": [";
     for (size_t i = 0; i < tok_s.size(); i++) j << (i ? ", " : "") << tok_s[i];
