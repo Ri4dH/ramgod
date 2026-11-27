@@ -1,6 +1,6 @@
 <h1 align="center">ramgod</h1>
 
-<p align="center"><b>Run Mixture-of-Experts LLMs that are bigger than your RAM on a Mac, 2–4× faster than llama.cpp.</b></p>
+<p align="center"><b>Run Mixture-of-Experts LLMs that are bigger than your RAM on a Mac, 3–4× faster than llama.cpp.</b></p>
 
 <p align="center">
   <img alt="macOS Apple Silicon" src="https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple&logoColor=white">
@@ -12,32 +12,32 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/race-dark.svg">
-    <img src="docs/images/race-light.svg" alt="Animated side-by-side replay: llama.cpp and ramgod generating the same answer with gpt-oss-20b on an 8 GB M1; ramgod finishes 48 tokens in 14 s, by which time llama.cpp has produced 11" width="900">
+    <img src="docs/images/race-light.svg" alt="Animated side-by-side replay: llama.cpp and ramgod generating the same answer with gpt-oss-20b on an 8 GB M1; ramgod finishes 48 tokens in 17 s, by which time llama.cpp has produced 10" width="900">
   </picture>
 </p>
 
 <p align="center"><sub>Real-time replay of measured per-token timings from one A/B run (gpt-oss-20b, 11.6 GB, on an 8 GB M1). Both produce the same text.</sub></p>
 
-ramgod streams a MoE model's experts from the SSD as they are needed. On an 8 GB MacBook it runs **gpt-oss-20b (11.6 GB) at 3.5 tokens/s** and **Qwen3-30B-A3B (18.6 GB) at 2.6 tokens/s**. Both models are larger than the machine's RAM, and with default settings llama.cpp can't run either one. The output is the same as llama.cpp's: llama.cpp still does all the math, ramgod only decides *when and how* the weights get from the SSD into RAM.
+ramgod streams a MoE model's experts from the SSD as they are needed. On an 8 GB MacBook it runs **gpt-oss-20b (11.6 GB) at 2.8 tokens/s** (4.3× llama.cpp) and **Qwen3-30B-A3B (18.6 GB) at 3.0 tokens/s** (3.3×). Both models are larger than the machine's RAM, and with default settings llama.cpp can't run either one. The output is the same as llama.cpp's: llama.cpp still does all the math, ramgod only decides *when and how* the weights get from the SSD into RAM.
 
 ## Results
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-dark.svg">
-    <img src="docs/images/speed-light.svg" alt="Bar chart of tokens per second: gpt-oss-20b, llama.cpp 1.02 vs ramgod 3.46 (3.4x); Qwen3-30B-A3B, llama.cpp 1.16 vs ramgod 2.57 (2.2x); llama.cpp default settings fail on both" width="860">
+    <img src="docs/images/speed-light.svg" alt="Bar chart of tokens per second: gpt-oss-20b, llama.cpp 0.65 vs ramgod 2.78 (4.3x); Qwen3-30B-A3B, llama.cpp 0.91 vs ramgod 3.04 (3.3x); llama.cpp default settings fail on both" width="860">
   </picture>
 </p>
 
 | 8 GB M1, macOS 26, same prompt, greedy | gpt-oss-20b Q4_K_M (11.6 GB) | Qwen3-30B-A3B-Instruct-2507 Q4_K_M (18.6 GB) |
 |---|---:|---:|
 | llama.cpp, default settings | fails (out of GPU memory) | fails (out of GPU memory) |
-| llama.cpp, best settings found¹ | 1.02 tok/s | 1.16 tok/s |
-| **ramgod** | **3.46 tok/s (3.4×)** | **2.57 tok/s (2.2×)** |
+| llama.cpp, best settings found¹ | 0.65 tok/s | 0.91 tok/s |
+| **ramgod** | **2.78 tok/s (4.3×)** | **3.04 tok/s (3.3×)** |
 
 ¹ `-ngl 99 --n-cpu-moe 99 --repack 0 -lm mmap` (attention on the GPU, experts on the CPU from the memory-mapped file). llama.cpp's own `--moe-cache-mib` was slower and `--lazy on` made no difference. See [the benchmark notes](docs/HANDOFF.md#step-5-fairness-checks--tuning-sweep-2026-11-26-evening).
 
-Each number is the median of alternating back-to-back runs ([`scripts/engine_ab.py`](scripts/engine_ab.py), raw tables in [`docs/reports/`](docs/reports/)). The gpt-oss numbers come from a clean machine (only a terminal open). The Qwen3 numbers were measured with other apps running. Absolute speed moves ±25% with free RAM, and in every A/B session the gpt-oss ratio was 2.8–4×.
+Each number is the median of 3 alternating back-to-back rounds ([`scripts/engine_ab.py`](scripts/engine_ab.py)), both models in the same session with only a terminal open (tables in [`docs/reports/`](docs/reports/), raw runs in `docs/reports/ab-20261127-012238/` and `ab-20261127-013006/`). Absolute speed moves ±25% with free RAM, for llama.cpp as much as for ramgod (an earlier session measured 1.02 vs 3.46 tok/s on gpt-oss), so compare the ratios: 2.8–4.3× on gpt-oss in every A/B session so far.
 
 ## Why it's faster
 
@@ -46,7 +46,7 @@ A MoE model only uses a few experts per token (gpt-oss-20b: 4 of 32 per layer), 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/time-dark.svg">
-    <img src="docs/images/time-light.svg" alt="Stacked bars of seconds per token: both spend 0.13 s computing; llama.cpp waits 0.85 s on page faults, ramgod waits 0.16 s" width="860">
+    <img src="docs/images/time-light.svg" alt="Stacked bars of seconds per token: both spend 0.13 s computing; llama.cpp waits 1.41 s on page faults, ramgod waits 0.23 s" width="860">
   </picture>
 </p>
 
@@ -54,7 +54,8 @@ ramgod hooks llama.cpp's per-layer router output (the `ffn_moe_topk` tensor) and
 
 1. **Reads the chosen experts in large parallel chunks.** 8 I/O threads, 4 MB reads, zero-copy (`F_RDADVISE`), skipping pages already in RAM (`mincore`). Because macOS has a unified buffer cache, these reads fill the very pages llama.cpp's mapping uses, so llama.cpp then runs with no I/O stalls.
 2. **Predicts the next layer's experts and prefetches them** while the current layer computes ("pre-gating"). It applies layer L+1's router to layer L's hidden state, which finds **87–89% of the experts the next layer will pick**. This is on by default for models with large experts (gpt-oss: +10–17%) and off for small ones, where it doesn't pay.
-3. **Keeps every cached expert a clean page of the model file.** On an 8 GB machine, an engine-owned cache gets compressed and swapped by macOS (10 GB swapped out in one test). File pages are dropped for free, so ramgod never swaps.
+3. **Maps the freshly read pages before llama.cpp touches them.** On Apple Silicon a page that just arrived from the SSD faults twice on first use (~1.7 µs, ~50k pages per token), and the math threads would take those faults in the middle of the expert matmuls. Two background threads touch every new page twice right after it's read, which takes compute from 6.4 to 4.4 ms per layer, close to the 4.0 ms it takes with everything already in RAM.
+4. **Keeps every cached expert a clean page of the model file.** On an 8 GB machine, an engine-owned cache gets compressed and swapped by macOS (10 GB swapped out in one test). File pages are dropped for free, so ramgod never swaps.
 
 <p align="center">
   <picture>
@@ -63,7 +64,7 @@ ramgod hooks llama.cpp's per-layer router output (the `ffn_moe_topk` tensor) and
   </picture>
 </p>
 
-The full engineering log, including everything that *didn't* work and why (LFU steering, `mlock` pinning, an anonymous expert cache, 2-layer lookahead, prefaulting, thread counts), is in [docs/HANDOFF.md](docs/HANDOFF.md).
+The full engineering log, including everything that *didn't* work and why (LFU steering, `mlock` pinning, an anonymous expert cache, 2-layer lookahead, read sizes and thread counts, and why reads into RAM top out at ~3.1 GB/s on this machine), is in [docs/HANDOFF.md](docs/HANDOFF.md).
 
 ## Quick start
 

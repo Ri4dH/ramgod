@@ -7,7 +7,7 @@
   time-*.svg   where one token's time goes: compute vs waiting on the SSD
   how-*.svg    diagram of the per-layer pipeline (not to scale)
 
-Usage: python3 scripts/make_readme_assets.py --ab docs/reports/ab-20261126-182324 --pieces docs/images/race-text.json
+Usage: python3 scripts/make_readme_assets.py --ab docs/reports/ab-20261127-012238 --pieces docs/images/race-text.json
 """
 from __future__ import annotations
 
@@ -201,7 +201,9 @@ def speed(t: dict, models: list[tuple[str, float, float]]) -> str:
 def timechart(t: dict, llama_s: float, ram_s: float, ram_wait: float) -> str:
     W, H, left, right, top, bh = 900, 262, 130, 70, 92, 30
     compute = ram_s - ram_wait
-    sx = lambda v: left + v / 1.1 * (W - left - right)  # noqa: E731
+    xmax = (int(llama_s / 0.25) + 1) * 0.25 + 0.1   # room for the total label past the longest bar
+    ticks = [k * 0.25 for k in range(int((xmax - 0.1) / 0.25) + 1)]
+    sx = lambda v: left + v / xmax * (W - left - right)  # noqa: E731
     b = [f'<rect width="{W}" height="{H}" rx="12" fill="{t["surface"]}" stroke="{t["border"]}"/>',
          text(24, 34, "Where one token's time goes (gpt-oss-20b)", t["ink"], 17, 700),
          text(24, 56, "seconds per token · the math is the same in both; the difference is waiting for the SSD",
@@ -214,7 +216,7 @@ def timechart(t: dict, llama_s: float, ram_s: float, ram_wait: float) -> str:
         lx -= 30
     rows = [("llama.cpp", llama_s - compute, "16 KB page faults, ~0.4 GB/s"),
             ("ramgod", ram_wait, "parallel 4 MB reads + prefetch")]
-    for v in (0, 0.25, 0.5, 0.75, 1.0):
+    for v in ticks:
         b.append(f'<line x1="{sx(v):.1f}" y1="{top - 8}" x2="{sx(v):.1f}" y2="{top + 2 * (bh + 22)}" '
                  f'stroke="{t["axis"] if v == 0 else t["grid"]}"/>')
         b.append(text(sx(v), top + 2 * (bh + 22) + 16, f"{v:g} s", t["ink2"], 11, anchor="middle"))
@@ -275,7 +277,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ab", type=Path, required=True, help="gpt-oss A/B run directory (llama.cpp + default)")
     ap.add_argument("--pieces", type=Path, required=True, help="ramgod run JSON containing generated pieces")
-    ap.add_argument("--qwen", default="1.16,2.57", help="Qwen3 llama.cpp,ramgod tok/s (from its A/B report)")
+    ap.add_argument("--qwen", default="0.91,3.04", help="Qwen3 llama.cpp,ramgod tok/s (from its A/B report)")
     a = ap.parse_args()
     runs = load_ab(a.ab)
     llama, ram = median_run(runs["llama"]), median_run(runs["ramgod"])
