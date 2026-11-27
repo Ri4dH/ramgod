@@ -91,6 +91,11 @@ Other commands:
 ./build/ramgod bench-fetch -m MODEL                     # how fast your SSD reads whole experts
 python3 scripts/engine_ab.py --model MODEL --rounds 3   # alternating A/B benchmark → docs/reports/
 ./build/ramgod --help
+
+# optional, gpt-oss: train a small correction for the next-layer predictor (~45 min, 4.5 GB of temporary
+# recordings; writes MODEL's .pregate file, which ramgod then loads automatically): +0-8% in our tests
+python3 scripts/pregate_train.py record --model MODEL && python3 scripts/pregate_train.py record-chat --model MODEL
+python3 scripts/pregate_train.py fit --model MODEL --write
 ```
 
 For the best speed, close memory-hungry apps (browsers, Docker) and keep the Mac plugged in: Low Power Mode halves the speed. Every byte of free RAM becomes expert cache.

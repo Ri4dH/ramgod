@@ -9,7 +9,7 @@ const char * mode_name(Mode m);
 
 struct Opts {
     std::string cmd;                 // run | chat | bench-fetch
-    std::string model, json;
+    std::string model, json, record;
     std::string prompt = "Explain how a solid-state drive stores data, in simple terms.";
     bool prompt_given = false;
     Mode mode = Mode::fetch;
@@ -37,6 +37,7 @@ struct Opts {
     bool pregate_dry = false;
     bool pregate_stats = false;      // score the self-check and 2-ahead predictions too
     int demand_chunk_kb = 0;         // read size for demand reads (0 = --chunk-mb)
+    bool pregate_fit = true;         // use <model>.pregate if present (--no-pregate-fit)
     bool prefetch_first = false;     // old order of reads at each layer (A/B only)
     bool two_sync = false;           // old behaviour: a separate graph stop for ffn_inp (A/B only)
 

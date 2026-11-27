@@ -20,12 +20,19 @@ public:
     int n_expert() const { return n_expert_; }
 
     // Experts of `layer` ranked best-first, from a hidden state x[n_embd] taken earlier in the network.
-    std::vector<int> rank(int layer, const float * x) const;
+    // next: x is layer-1's residual stream, so the fitted correction applies (if loaded).
+    std::vector<int> rank(int layer, const float * x, bool next = false) const;
+    // Loads <model>.pregate (from scripts/pregate_train.py) if it exists: per layer a learned correction
+    // A, c so that layer L+1's experts are ranked by (W + A)·h + b + c from layer L's hidden state.
+    // Returns false if the file exists but doesn't match the model.
+    bool load_fit(const std::string & gguf_path, std::string & err);
+    bool has_fit() const { return !wc_.empty(); }
 
 private:
     int n_embd_ = 0, n_expert_ = 0;
     float eps_ = 1e-5f;
     std::vector<std::vector<float>> w_, b_, norm_;   // per layer: [n_expert * n_embd], [n_expert], [n_embd]
+    std::vector<std::vector<float>> wc_, bc_;        // corrected router per layer (empty for layer 0 / without a fit)
 };
 
 // Recall bookkeeping: how many of the actual top-k experts were in the predicted top-m.

@@ -170,7 +170,8 @@ static void report(const Opts & o, Engine & e, const std::vector<std::string> & 
     }
     if (h.pg) {
         auto pct = [](uint64_t a, uint64_t b) { return b ? 100.0 * a / b : 0.0; };
-        fprintf(stderr, "   pregate: recall@%d %.1f%%, recall@%d %.1f%% (self-check %.1f%%, needs --pregate-stats)%s\n", e.map.n_expert_used,
+        fprintf(stderr, "   pregate%s: recall@%d %.1f%%, recall@%d %.1f%% (self-check %.1f%%, needs --pregate-stats)%s\n",
+                e.pregate.has_fit() ? " (learned fit)" : "", e.map.n_expert_used,
                 pct(h.st.hit_at_k, h.st.actual), h.pg_m, pct(h.st.hit_at_m, h.st.actual),
                 pct(h.st_self.hit_at_k, h.st_self.actual), h.pg_prefetch ? "" : " [dry run]");
         if (h.pg_stats || h.pg_ahead >= 2)
@@ -209,6 +210,7 @@ static void report(const Opts & o, Engine & e, const std::vector<std::string> & 
       << ", \"fetch_mb_per_token\": " << fetch_mb << ", \"fetch_wait_s_per_token\": " << wait << ", \"io_busy_s_per_token\": " << (f2.io_busy_s - f1.io_busy_s) / nt << ", \"expert_hit_rate\": " << hit
       << ", \"cancelled_per_token\": " << (f2.experts_cancelled - f1.experts_cancelled) / nt << ", \"cancelled_mb_per_token\": " << (f2.bytes_cancelled - f1.bytes_cancelled) / 1e6 / nt
       << ", \"between_ms_per_layer\": " << h.t_between / nt / (e.map.n_layer - 1) * 1e3 << ", \"io_qd\": " << (f2.io_busy_s > f1.io_busy_s ? (f2.io_qd_s - f1.io_qd_s) / (f2.io_busy_s - f1.io_busy_s) : 0.0)
+      << ", \"pregate_fit\": " << (e.pregate.has_fit() ? "true" : "false") << ", \"pregate_recall\": " << (h.st.actual ? (double) h.st.hit_at_k / h.st.actual : 0.0)
       << ", \"faults_per_token\": " << faults << ", \"user_s_per_token\": " << user << ", \"sys_s_per_token\": " << sys
       << ", \"swapout_mb\": " << swapout_mb << ", \"compressed_mb\": " << compress_mb << ", \"token_s\": [";
     for (size_t i = 0; i < tok_s.size(); i++) j << (i ? ", " : "") << tok_s[i];

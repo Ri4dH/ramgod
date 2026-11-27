@@ -62,8 +62,8 @@ def config_args(name: str) -> list[str]:
     raise SystemExit(f"unknown config {name!r}; known: {', '.join(CONFIGS)} (or 'default <flags>')")
 
 
-def run(model: str, name: str, args: list[str], n_gen: int, out: Path) -> dict | None:
-    cmd = [str(BIN), "run", "-m", model, "-n", str(n_gen), "-q", "--json", str(out), *args]
+def run(model: str, name: str, args: list[str], n_gen: int, out: Path, prompt: str | None = None) -> dict | None:
+    cmd = [str(BIN), "run", "-m", model, "-n", str(n_gen), "-q", "--json", str(out), *(["-p", prompt] if prompt else []), *args]
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0 or not out.exists():
         print(f"  {name}: failed ({p.stderr.strip().splitlines()[-1:] or ['?']})")
@@ -79,6 +79,7 @@ def main() -> int:
     ap.add_argument("--model", required=True)
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("-n", "--n-gen", type=int, default=48)
+    ap.add_argument("--prompt", help="prompt (default: ramgod's built-in one)")
     ap.add_argument("--only", help="comma-separated config names to run (default: %s)" % ", ".join(DEFAULT))
     a = ap.parse_args()
     if not BIN.exists():
@@ -93,7 +94,7 @@ def main() -> int:
     for r in range(1, a.rounds + 1):
         print(f"round {r}/{a.rounds}")
         for i, name in enumerate(names):
-            d = run(a.model, name, config_args(name), a.n_gen, outdir / f"r{r}-{i}.json")
+            d = run(a.model, name, config_args(name), a.n_gen, outdir / f"r{r}-{i}.json", a.prompt)
             if d:
                 results[name].append(d)
 

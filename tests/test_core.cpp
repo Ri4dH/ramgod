@@ -110,6 +110,30 @@ static void test_pregate(const std::string & path) {
     const std::vector<int> r0 = p.rank(0, x.data()), r1 = p.rank(1, x.data());
     CHECK((r0 == std::vector<int>{3, 2, 1, 0}));   // logits = expert index (ffn_norm, no bias)
     CHECK((r1 == std::vector<int>{1, 3, 0, 2}));   // logits = bias (post_attention_norm + bias)
+
+    // learned correction (<model>.pregate): layer 1's c pushes expert 0 to the top for next-layer
+    // predictions only; a file for another shape is refused
+    const std::string side = path + ".pregate";
+    auto write_side = [&](uint32_t n_embd) {
+        FILE * f = fopen(side.c_str(), "wb");
+        const uint32_t hdr[4] = {1, (uint32_t) N_LAYER, (uint32_t) N_EXPERT, n_embd};
+        fwrite("RGPG", 1, 4, f);
+        fwrite(hdr, sizeof hdr, 1, f);
+        std::vector<float> a((size_t) N_EXPERT * n_embd, 0.0f), c(N_EXPERT, 0.0f);
+        c[0] = 10.0f;
+        fwrite(a.data(), sizeof(float), a.size(), f);
+        fwrite(c.data(), sizeof(float), c.size(), f);
+        fclose(f);
+    };
+    write_side(N_EMBD);
+    CHECK(p.load_fit(path, err) && p.has_fit());
+    CHECK(p.rank(1, x.data(), true)[0] == 0);
+    CHECK((p.rank(1, x.data(), false) == std::vector<int>{1, 3, 0, 2}));
+    Pregate q;
+    q.load(path, N_LAYER, err);
+    write_side(N_EMBD + 1);
+    CHECK(!q.load_fit(path, err) && !q.has_fit());
+    unlink(side.c_str());
 }
 
 static void test_fetcher(const std::string & path) {

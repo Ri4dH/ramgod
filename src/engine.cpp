@@ -8,6 +8,7 @@
 
 Engine::~Engine() {
     fetcher.reset();   // stop I/O and toucher threads before llama.cpp unmaps the model they touch
+    if (hook.rec) fclose(hook.rec);
     if (ctx) llama_free(ctx);
     if (pool_) pool_free_(pool_);
     if (model) llama_model_free(model);
@@ -72,12 +73,17 @@ bool Engine::open(int n_ctx, std::string & err) {
     hook.map = &map;
     hook.cache = cache.get();
     hook.dump = o.dump;
+    if (!o.record.empty()) {
+        hook.rec = fopen(o.record.c_str(), "wb");
+        if (!hook.rec) { err = "cannot write " + o.record; return false; }
+    }
     // Prefetching pays off when an expert read takes long (gpt-oss: 13 MB experts, +10-17%). With small
     // experts (qwen3moe: 3 MB) the extra per-layer sync and predictor cost more than they save.
     const bool big_experts = map.expert_bytes(0, 0) >= (8ull << 20);
     const bool use_pregate = o.pregate_set ? o.pregate : (o.pregate && big_experts);
     if ((use_pregate || o.pregate_dry) && o.mode != Mode::none) {
         if (!pregate.load(o.model, map.n_layer, err)) { err = "pregate: " + err; return false; }
+        if (o.pregate_fit && !pregate.load_fit(o.model, err)) fprintf(stderr, "ramgod: %s; using the plain predictor\n", err.c_str());
         hook.pg = &pregate;
         hook.pg_m = o.pregate_m > 0 ? o.pregate_m : map.n_expert_used;
         hook.pg_prefetch = !o.pregate_dry && o.mode == Mode::fetch;

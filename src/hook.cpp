@@ -45,7 +45,7 @@ static void on_ffn_inp(Hook * h, ggml_tensor * t, int layer) {
     std::vector<float> x(h->pg->n_embd());
     read_tensor(t, x.data(), x.size() * sizeof(float));
     const auto t1 = Clock::now();
-    if (layer + 1 < h->n_layer) h->pred[layer + 1] = h->pg->rank(layer + 1, x.data());
+    if (layer + 1 < h->n_layer) h->pred[layer + 1] = h->pg->rank(layer + 1, x.data(), true);
     if (h->pg_stats) h->pred_self[layer] = h->pg->rank(layer, x.data());   // diagnostics only
     if ((h->pg_stats || h->pg_ahead >= 2) && layer + 2 < h->n_layer) h->pred2[layer + 2] = h->pg->rank(layer + 2, x.data());
     const auto t2 = Clock::now();
@@ -82,6 +82,22 @@ static ggml_tensor * find_ffn_inp(ggml_tensor * t, const char * want, int depth 
     for (int i = 0; i < GGML_MAX_SRC; i++)
         if (ggml_tensor * r = find_ffn_inp(t->src[i], want, depth + 1)) return r;
     return nullptr;
+}
+
+// --record: appends layer L's residual stream for every token of the batch, as f16:
+// int32 layer, int32 n_tokens, int32 n_embd, then n_tokens rows of n_embd halfs.
+static void record_ffn_inp(Hook * h, ggml_tensor * topk, int layer) {
+    char want[32];
+    snprintf(want, sizeof want, "ffn_inp-%d", layer);
+    ggml_tensor * x = find_ffn_inp(topk, want);
+    if (!x || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x)) return;
+    const int32_t hdr[3] = {layer, (int32_t) x->ne[1], (int32_t) x->ne[0]};
+    std::vector<float> f(ggml_nelements(x));
+    read_tensor(x, f.data(), f.size() * sizeof(float));
+    std::vector<ggml_fp16_t> half(f.size());
+    ggml_fp32_to_fp16_row(f.data(), half.data(), (int64_t) f.size());
+    fwrite(hdr, sizeof hdr, 1, h->rec);
+    fwrite(half.data(), sizeof(ggml_fp16_t), half.size(), h->rec);
 }
 
 bool hook_eval_cb(ggml_tensor * t, bool ask, void * ud) {
@@ -124,6 +140,7 @@ bool hook_eval_cb(ggml_tensor * t, bool ask, void * ud) {
             memcpy(&v, buf.data() + i * t->nb[0] + j * t->nb[1], sizeof v);
             if (std::find(ex.begin(), ex.end(), v) == ex.end()) ex.push_back(v);
         }
+    if (h->rec) record_ffn_inp(h, t, layer);
     // Queue this layer's reads first, then predict + prefetch layer L+1 behind them, then wait. The
     // other order let idle I/O threads start ~8 prefetch reads that the urgent reads then queued behind.
     std::shared_ptr<Fetcher::Ticket> ticket;

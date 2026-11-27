@@ -7,6 +7,8 @@
 //                   before the expert matmuls of layer L run
 #pragma once
 
+#include <cstdio>
+
 #include "options.h"
 #include "pregate.h"
 
@@ -44,6 +46,7 @@ struct Hook {
     std::chrono::steady_clock::time_point last_return;
     bool has_last = false;
     std::vector<int32_t> scratch;
+    FILE * rec = nullptr;                           // --record: every layer's ffn_inp, for training the predictor
 };
 
 // ggml_backend_sched_eval_callback; user data is a Hook*.

@@ -32,12 +32,14 @@ const char * mode_name(Mode m) {
         "  -t N                 CPU threads for compute\n"
         "  -q                   run: print only the stats\n"
         "  -v, --verbose        show llama.cpp logs\n"
-        "  --json FILE          run: write stats as JSON\n\n"
+        "  --json FILE          run: write stats as JSON\n"
+        "  --record FILE        run: save every layer's hidden state (training data for the predictor)\n\n"
         "engine:\n"
         "  --mode M             fetch (default) | none (plain llama.cpp) | observe | cache (experimental)\n"
         "  --pregate M          prefetch the M experts predicted for the next layer (0 = off; default:\n"
         "                       the model's top-k when experts are >= 8 MB, e.g. gpt-oss; off otherwise, e.g. qwen3moe)\n"
         "  --pregate-dry        measure the predictor without prefetching\n"
+        "  --no-pregate-fit     ignore <model>.pregate (the learned correction from scripts/pregate_train.py)\n"
         "  --pregate-stats      also score self-check and 2-layers-ahead predictions\n"
         "  --io pread|advise    how I/O threads read (default advise = zero-copy)\n"
         "  --io-threads N       I/O threads (default 8)\n"
@@ -85,6 +87,7 @@ Opts parse_options(int argc, char ** argv) {
         else if (s == "-t") o.threads = inext();
         else if (s == "-q") o.quiet = true;
         else if (s == "--json") o.json = next();
+        else if (s == "--record") o.record = next();
         else if (s == "--mode") {
             const std::string m = next();
             if (m == "none") o.mode = Mode::none;
@@ -98,6 +101,7 @@ Opts parse_options(int argc, char ** argv) {
         else if (s == "--pregate-stats") o.pregate_stats = true;
         else if (s == "--two-sync") o.two_sync = true;
         else if (s == "--prefetch-first") o.prefetch_first = true;
+        else if (s == "--no-pregate-fit") o.pregate_fit = false;
         else if (s == "--demand-chunk-kb") o.demand_chunk_kb = inext();
         else if (s == "--io") {
             const std::string v = next();
