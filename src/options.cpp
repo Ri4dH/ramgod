@@ -42,7 +42,8 @@ const char * mode_name(Mode m) {
         "  --io pread|advise    how I/O threads read (default advise = zero-copy)\n"
         "  --io-threads N       I/O threads (default 8)\n"
         "  --chunk-mb N         read size (default 4)\n"
-        "  --cache N [--pin]    keep an LFU set of N experts per layer (pin: mlock it)\n"
+        "  --pin-gb G           keep the most-used experts locked in RAM, up to G GB (default: 1/4 of RAM;\n"
+        "                       --no-pin = off). --cache N [--pin] sets N experts per layer instead\n"
         "  --no-prefault        don't pre-map freshly read pages into llama.cpp's mapping (default: on,\n"
         "                       --touch-threads N (2), --touch-passes N (2))\n"
         "  --no-cancel          keep reading mispredicted prefetches (A/B only)\n"
@@ -96,6 +97,7 @@ Opts parse_options(int argc, char ** argv) {
         else if (s == "--pregate-dry") o.pregate_dry = true;
         else if (s == "--pregate-stats") o.pregate_stats = true;
         else if (s == "--two-sync") o.two_sync = true;
+        else if (s == "--prefetch-first") o.prefetch_first = true;
         else if (s == "--io") {
             const std::string v = next();
             if (v != "advise" && v != "pread") usage();
@@ -105,6 +107,8 @@ Opts parse_options(int argc, char ** argv) {
         else if (s == "--chunk-mb") o.chunk_mb = inext();
         else if (s == "--cache") o.cache = inext();
         else if (s == "--pin") o.pin = true;
+        else if (s == "--pin-gb") o.pin_gb = (float) atof(next().c_str());
+        else if (s == "--no-pin") o.pin_gb = 0;
         else if (s == "--prefault") o.prefault = true;
         else if (s == "--no-prefault") o.prefault = false;
         else if (s == "--no-cancel") o.cancel = false;

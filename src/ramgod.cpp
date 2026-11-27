@@ -162,6 +162,12 @@ static void report(const Opts & o, Engine & e, const std::vector<std::string> & 
                 fetch_mb, wait, hit * 100, (f2.experts_prefetched - f1.experts_prefetched) / nt, (f2.experts_cancelled - f1.experts_cancelled) / nt,
                 (f2.bytes_cancelled - f1.bytes_cancelled) / 1e6 / nt,
                 !e.fetcher ? "n/a" : !o.prefault ? "off" : e.fetcher->has_model_base() ? "on" : "on but llama.cpp mapping not found");
+    if (e.fetcher) {
+        const double calls = std::max<double>(1, f2.fetch_calls - f1.fetch_calls);
+        fprintf(stderr, "   wait split: %.3f s/token in %.0f%% of layers reading unpredicted experts, %.3f s/token in %.0f%% of layers waiting for late prefetches\n",
+                (f2.wait_miss_s - f1.wait_miss_s) / nt, 100.0 * (f2.calls_miss - f1.calls_miss) / calls,
+                (f2.wait_late_s - f1.wait_late_s) / nt, 100.0 * (f2.calls_late - f1.calls_late) / calls);
+    }
     if (h.pg) {
         auto pct = [](uint64_t a, uint64_t b) { return b ? 100.0 * a / b : 0.0; };
         fprintf(stderr, "   pregate: recall@%d %.1f%%, recall@%d %.1f%% (self-check %.1f%%, needs --pregate-stats)%s\n", e.map.n_expert_used,
@@ -174,6 +180,17 @@ static void report(const Opts & o, Engine & e, const std::vector<std::string> & 
         fprintf(stderr, "   hook/token: topk readback %.1f ms, hidden readback %.1f ms, predict %.1f ms, prefetch issue %.1f ms\n",
                 h.t_topk_read * 1e3 / nt, h.t_inp_read * 1e3 / nt, h.t_inp_rank * 1e3 / nt, h.t_inp_prefetch * 1e3 / nt);
     }
+    if (e.fetcher) {   // how much of the experts the page cache holds at the end of the run
+        double res = 0; int full = 0, none = 0;
+        for (int l = 0; l < e.map.n_layer; l++)
+            for (int x = 0; x < e.map.n_expert; x++) {
+                const double r = e.fetcher->resident_fraction(l, x);
+                res += r * e.map.expert_bytes(l, x); full += r > 0.999; none += r < 0.001;
+            }
+        const int all = e.map.n_layer * e.map.n_expert;
+        fprintf(stderr, "   page cache at the end: %.2f GB of experts resident; %d of %d experts fully, %d partly, %d not at all; pinned: %d per layer (%.2f GB)\n",
+                res / 1e9, full, all, all - full - none, none, e.pinned_per_layer, e.pinned_per_layer * (double) e.map.n_layer * e.map.expert_bytes(0, 0) / 1e9);
+    }
     if (e.fetcher)
         fprintf(stderr, "   compute between layers: %.3f s/token (%.2f ms per layer: experts on CPU + next attention on GPU)\n",
                 h.t_between / nt, h.t_between / nt / (e.map.n_layer - 1) * 1e3);
@@ -185,7 +202,7 @@ static void report(const Opts & o, Engine & e, const std::vector<std::string> & 
     std::ofstream j(o.json);
     j << "{\"mode\": \"" << mode_name(o.mode) << "\", \"io\": \"" << (o.io_advise ? "advise" : "pread") << "\""
       << ", \"pregate\": " << (e.hook.pg ? e.hook.pg_m : 0) << ", \"pregate_ahead\": " << o.pregate_ahead << ", \"io_threads\": " << o.io_threads
-      << ", \"chunk_mb\": " << o.chunk_mb << ", \"cache_per_layer\": " << o.cache << ", \"pin\": " << (o.pin ? "true" : "false")
+      << ", \"chunk_mb\": " << o.chunk_mb << ", \"cache_per_layer\": " << (e.pinned_per_layer ? e.pinned_per_layer : o.cache) << ", \"pin\": " << (o.pin ? "true" : "false")
       << ", \"prefault\": " << (o.prefault ? "true" : "false") << ", \"cancel\": " << (o.cancel ? "true" : "false") << ", \"moe_cache_mib\": " << o.moe_cache_mib << ", \"lazy\": " << o.lazy << ", \"threads\": " << e.cparams.n_threads
       << ", \"load_s\": " << e.load_s << ", \"prompt_tokens\": " << n_prompt << ", \"prefill_s\": " << prefill_s
       << ", \"tokens\": " << tok_s.size() << ", \"steady_tok_s\": " << tps << ", \"pagein_mb_per_token\": " << pagein_mb

@@ -124,11 +124,15 @@ bool hook_eval_cb(ggml_tensor * t, bool ask, void * ud) {
             memcpy(&v, buf.data() + i * t->nb[0] + j * t->nb[1], sizeof v);
             if (std::find(ex.begin(), ex.end(), v) == ex.end()) ex.push_back(v);
         }
+    // Queue this layer's reads first, then predict + prefetch layer L+1 behind them, then wait. The
+    // other order let idle I/O threads start ~8 prefetch reads that the urgent reads then queued behind.
+    std::shared_ptr<Fetcher::Ticket> ticket;
+    if (!h->cache && !h->prefetch_first) ticket = h->fetcher->fetch_begin(layer, ex.data(), (int) ex.size());
     if (h->pg && h->one_sync) {
         char want_name[32];
         snprintf(want_name, sizeof want_name, "ffn_inp-%d", layer);
         ggml_tensor * inp = find_ffn_inp(t, want_name);
-        if (inp) on_ffn_inp(h, inp, layer);   // predicts + queues layer L+1 before L's demand fetch
+        if (inp) on_ffn_inp(h, inp, layer);   // predicts + queues layer L+1
         else if (!h->warned_no_inp) {
             h->warned_no_inp = true;
             fprintf(stderr, "ramgod: %s not reachable from the router output; using a separate sync point\n", want_name);
@@ -141,6 +145,7 @@ bool hook_eval_cb(ggml_tensor * t, bool ask, void * ud) {
         score(h->pred2[layer], ex, h->pg_m, h->st2);
     }
     if (h->cache) h->cache->ensure(layer, ex.data(), (int) ex.size());
+    else if (ticket) h->fetcher->fetch_wait(ticket);
     else h->fetcher->fetch(layer, ex.data(), (int) ex.size());
     h->last_return = Clock::now();
     h->has_last = true;

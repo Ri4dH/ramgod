@@ -127,13 +127,16 @@ static void test_fetcher(const std::string & path) {
         const int32_t a[2] = {0, 1}, b[1] = {2}, c[1] = {3};
         f.fetch(0, a, 2);
         f.fetch(0, a, 2);
-        f.fetch(0, b, 1);   // layer 0 holds {0,1} (2 uses each) -> one is evicted for 2
+        f.fetch(0, b, 1);   // layer 0 holds {0,1} (2 uses each); 2 (1 use) isn't admitted
+        f.fetch(0, b, 1);   // 2 uses: still not more than the victim's
+        CHECK(f.stats().experts_evicted == 0);
+        f.fetch(0, b, 1);   // 3 uses -> replaces one of {0,1}
         CHECK(f.resident_fraction(0, 0) == 1.0 && f.resident_fraction(0, 2) == 1.0);
         f.prefetch(1, c, 1);
         f.fetch(1, c, 1);   // waits for (or finds) the prefetched expert
         CHECK(f.resident_fraction(1, 3) == 1.0);
         const FetchStats s = f.stats();
-        CHECK(s.experts_requested == 6);
+        CHECK(s.experts_requested == 8);
         CHECK(s.experts_evicted == 1);
     }
     // cancellation: prefetches of layer 1 that the layer doesn't pick are dropped, and a cancelled

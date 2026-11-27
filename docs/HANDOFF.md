@@ -206,6 +206,14 @@ Findings (gpt-oss-20b):
 - llama.cpp's own allocations are small (Metal compute 147 MB, KV 12 MB), so there's no RAM to win back for cache there.
 - `engine_ab.py` accepts ad-hoc configs (`"default --flag ..."`) and reports compute ms/layer.
 
+## Step 10: read order + LFU pinning that doesn't churn (2026-11-27)
+- New stats: end-of-run residency (`page cache at the end`: only **1.83 GB** of gpt-oss's 10.2 GB of experts were resident, 366 of 768 experts *partly*), and a **wait split**: time in layers that had to read an unpredicted expert (~0.12 s/token, 37% of layers, ~13 ms each) vs layers that only waited for late prefetches (~0.07 s/token).
+- **Read order:** at each layer the hook queued layer L+1's prefetch *before* layer L's demand reads, so idle I/O threads started ~8 prefetch reads that the demand reads then waited behind. Now `fetch_begin(L)` → predict + prefetch L+1 → `fetch_wait(L)`. Paired runs: miss wait 0.124–0.135 → 0.104–0.110 s/token, prefetch starts later, net +3–5%. `--prefetch-first` = old order.
+- **Self-eviction works but doesn't raise throughput:** microbenchmark, both `msync(MS_INVALIDATE)` and `madvise(MADV_DONTNEED)` drop the pages at once (0% still resident), but reads into the page cache stay at 3.4 GB/s with or without it. The ceiling is page-cache insertion itself.
+- **LFU pinning churned:** the old policy admitted *every* needed expert and evicted the least-used, i.e. ~36 mlock + munlock of 13 MB per token (kernel time 0.36 → 0.6–0.8 s/token), which is why pinning read 20% fewer bytes but wasn't faster. Now a new expert replaces the least-used pinned one only if it has been used *more often* (counts halved every 16 tokens). A/B `reports/engine-ab-20261127-015041.md`: default 3.51, **pin 6: 3.71, pin 7: 3.79 tok/s** (604 / 506 / 487 MB/token), pinned configs won every round, kernel time unchanged. Pin 7 swapped 97 MB in one round.
+- **Pinning is now the default, sized to 1/4 of RAM** (`--pin-gb G`, `--no-pin`; `--cache N --pin` still overrides): 8 GB Mac → 2.15 GB → 6 experts/layer on gpt-oss, 14 on Qwen3.
+- Qwen3 A/B (`reports/engine-ab-20261127-015600.md`): no pin 3.34, **auto pin (14/layer) 3.47 tok/s**, 441 → 369 MB/token, won 2 of 3 rounds, no swap.
+
 ## Next steps
 1. ~~**Clean baseline.**~~ Done.
 2. ~~**Expert routing trace.**~~ Done.

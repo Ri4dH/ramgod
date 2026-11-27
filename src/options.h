@@ -28,6 +28,7 @@ struct Opts {
     int pregate_m2 = 2;              // experts prefetched for layer L+2 (most confident first)
     int cache = 0;                   // LFU set of N experts per layer (fetch: steering, cache: owned RAM)
     bool pin = false;                // mlock() the LFU set
+    float pin_gb = -1;               // default LFU+pin budget when --cache isn't given (-1 = 1/4 of RAM, 0 = off)
 
     // next-layer prediction
     bool pregate = true;             // prefetch predicted experts (gpt-oss A/B: +10-17%)
@@ -35,6 +36,7 @@ struct Opts {
     int pregate_m = -1;              // -1 = the model's top-k (4 for gpt-oss, 8 for qwen3moe)
     bool pregate_dry = false;
     bool pregate_stats = false;      // score the self-check and 2-ahead predictions too
+    bool prefetch_first = false;     // old order of reads at each layer (A/B only)
     bool two_sync = false;           // old behaviour: a separate graph stop for ffn_inp (A/B only)
 
     // llama.cpp knobs (also used to give the plain-llama.cpp baseline its best settings)

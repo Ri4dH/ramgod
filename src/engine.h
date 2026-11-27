@@ -26,6 +26,7 @@ struct Engine {
     Hook hook;
     llama_context_params cparams{};
     double load_s = 0;
+    int pinned_per_layer = 0;   // experts per layer kept mlock()ed (0 = none)
 
     Engine(const Opts & opts, const ExpertMap & m) : o(opts), map(m) {}
     ~Engine();

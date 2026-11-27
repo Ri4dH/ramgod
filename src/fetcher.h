@@ -35,6 +35,9 @@ struct FetchStats {
     uint64_t chunks = 0;
     double wait_s = 0;                // time fetch() spent blocked
     double io_busy_s = 0;             // time with at least one read in flight
+    double wait_miss_s = 0;           // part of wait_s in fetch() calls that had to read an unprefetched expert
+    double wait_late_s = 0;           // part of wait_s in calls that only waited for prefetches still in flight
+    uint64_t fetch_calls = 0, calls_miss = 0, calls_late = 0;
     double io_qd_s = 0;               // integral of reads in flight over time (/ io_busy_s = mean queue depth)
 };
 
@@ -58,8 +61,13 @@ public:
     ~Fetcher();
     bool open(std::string & err);
 
-    // Blocks until all listed experts of `layer` are in the page cache.
+    struct Ticket;
+    // Blocks until all listed experts of `layer` are in the page cache (= fetch_begin + fetch_wait).
     void fetch(int layer, const int32_t * experts, int n);
+    // Queues the reads for these experts ahead of all prefetch work and returns; fetch_wait() blocks
+    // until they're in. Lets the caller issue the next layer's prefetch in between, behind them.
+    std::shared_ptr<Ticket> fetch_begin(int layer, const int32_t * experts, int n);
+    void fetch_wait(const std::shared_ptr<Ticket> & t);
     // Queues reads for these experts behind any fetch() work and returns immediately.
     void prefetch(int layer, const int32_t * experts, int n);
     // Fraction of the expert's pages that are resident (0..1).
@@ -89,6 +97,15 @@ private:
         int layer = -1, expert = -1;   // pin / unpin
     };
 
+public:
+    struct Ticket {
+        int layer = -1;
+        std::chrono::steady_clock::time_point t0;
+        std::vector<std::shared_ptr<Batch>> wait;
+        std::vector<int> pin_now;
+        bool fresh = false;   // some expert had to be read (not prefetched, not resident)
+    };
+private:
     // Splits the non-resident parts of an expert into jobs. Returns an empty list if all resident.
     std::vector<Job> plan(int layer, int expert, const std::shared_ptr<Batch> & b);
     void enqueue(std::vector<Job> & jobs, bool urgent);

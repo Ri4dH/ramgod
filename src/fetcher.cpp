@@ -126,9 +126,10 @@ template <class F> static void for_inner_pages(const std::vector<ByteRange> & ra
 }
 
 // LFU over each layer's experts: at most cache_per_layer experts per layer are "admitted". When a
-// needed expert isn't admitted and the layer is full, the least-used admitted expert not needed right
-// now (oldest on ties) is evicted. If every admitted expert is needed (a long prompt), the new one is
-// used without being admitted. Admitted experts are pinned with mlock() once read (if cfg_.pin), so
+// needed expert isn't admitted and the layer is full, it replaces the least-used admitted expert not
+// needed right now (oldest on ties), but only if it has been used more often than that victim, so a
+// one-off expert doesn't churn the set (each swap is an mlock + munlock of ~13 MB). Use counts are
+// halved every 16 tokens so the set follows the text. Experts not admitted are read and used as usual. Admitted experts are pinned with mlock() once read (if cfg_.pin), so
 // the OS can't evict them; evicted ones are unpinned (pin) or deactivated with MADV_DONTNEED.
 // Returns the experts admitted by this call.
 std::vector<int> Fetcher::steer(int layer, const int32_t * experts, int n) {
@@ -136,6 +137,8 @@ std::vector<int> Fetcher::steer(int layer, const int32_t * experts, int n) {
     const int cap = cfg_.cache_per_layer;
     if (cap <= 0 || !mapping_) return admitted;
     tick_++;
+    if (tick_ % (16ull * map_.n_layer) == 0)
+        for (auto & c : count_) c /= 2;
     const size_t base = (size_t) layer * map_.n_expert;
     auto needed = [&](int e) { return std::find(experts, experts + n, e) != experts + n; };
     for (int i = 0; i < n; i++) {
@@ -154,7 +157,7 @@ std::vector<int> Fetcher::steer(int layer, const int32_t * experts, int n) {
                 if (victim < 0 || count_[base + x] < count_[base + victim] ||
                     (count_[base + x] == count_[base + victim] && last_[base + x] < last_[base + victim])) victim = x;
             }
-            if (victim < 0) continue;   // bypass
+            if (victim < 0 || count_[base + e] <= count_[base + victim]) continue;   // bypass
             admitted_[base + victim] = 0;
             n_admitted_[layer]--;
             stats_.experts_evicted++;
@@ -174,12 +177,17 @@ std::vector<int> Fetcher::steer(int layer, const int32_t * experts, int n) {
 }
 
 void Fetcher::fetch(int layer, const int32_t * experts, int n) {
-    const auto t0 = Clock::now();
-    std::vector<std::shared_ptr<Batch>> wait;
-    std::vector<int> pin_now, todo;
+    fetch_wait(fetch_begin(layer, experts, n));
+}
+
+std::shared_ptr<Fetcher::Ticket> Fetcher::fetch_begin(int layer, const int32_t * experts, int n) {
+    auto tk = std::make_shared<Ticket>();
+    tk->layer = layer;
+    tk->t0 = Clock::now();
+    std::vector<int> todo;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        pin_now = steer(layer, experts, n);
+        tk->pin_now = steer(layer, experts, n);
         if (cfg_.cancel) cancel_unpicked(layer, experts, n);
         for (int i = 0; i < n; i++) {
             const int e = experts[i];
@@ -189,7 +197,7 @@ void Fetcher::fetch(int layer, const int32_t * experts, int n) {
             if (pend) {   // being prefetched: wait for it, and move its queued work to the front
                 stats_.experts_waited++;
                 promote(pend);
-                wait.push_back(pend);
+                tk->wait.push_back(pend);
             } else {
                 todo.push_back(e);
             }
@@ -201,6 +209,7 @@ void Fetcher::fetch(int layer, const int32_t * experts, int n) {
     for (int e : todo) {
         auto b = std::make_shared<Batch>();
         b->layer = layer; b->expert = e;
+        b->urgent = true;
         planned.emplace_back(b, plan(layer, e, b));
         // big batches (a prompt needs most experts of every layer) read faster with pread
         if (n > map_.n_expert_used) for (auto & j : planned.back().second) j.zero_copy = false;
@@ -212,21 +221,30 @@ void Fetcher::fetch(int layer, const int32_t * experts, int n) {
             b->remaining = (int) jobs.size();
             pending_[(size_t) layer * map_.n_expert + b->expert] = b;
             enqueue(jobs, true);
-            wait.push_back(b);
+            tk->wait.push_back(b);
+            tk->fresh = true;
         }
     }
     cv_.notify_all();
-    for (auto & b : wait) {
+    return tk;
+}
+
+void Fetcher::fetch_wait(const std::shared_ptr<Ticket> & tk) {
+    for (auto & b : tk->wait) {
         std::unique_lock<std::mutex> lk(b->mu);
         b->cv.wait(lk, [&] { return b->done; });
     }
     std::lock_guard<std::mutex> lk(mu_);
-    stats_.wait_s += seconds_since(t0);
+    const double w = seconds_since(tk->t0);
+    stats_.wait_s += w;
+    stats_.fetch_calls++;
+    if (tk->fresh) { stats_.wait_miss_s += w; stats_.calls_miss++; }
+    else if (!tk->wait.empty()) { stats_.wait_late_s += w; stats_.calls_late++; }
     // mlock() costs ~ms per expert, so it runs on an I/O thread, off the critical path
-    if (cfg_.pin && !pin_now.empty()) {
-        for (int e : pin_now) {
+    if (cfg_.pin && !tk->pin_now.empty()) {
+        for (int e : tk->pin_now) {
             Job j{0, 0, nullptr, Job::pin, false};
-            j.layer = layer; j.expert = e;
+            j.layer = tk->layer; j.expert = e;
             queue_.push_back(j);
         }
         cv_.notify_all();

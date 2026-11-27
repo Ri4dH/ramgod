@@ -35,6 +35,7 @@ struct Hook {
     int pg_ahead = 1;                               // 2: also prefetch layer L+2
     int pg_m2 = 2;                                  // experts prefetched for layer L+2
     bool pg_stats = false;                          // also score self-check and 2-ahead predictions
+    bool prefetch_first = false;                    // old order: queue L+1's prefetch before L's reads (A/B only)
     bool one_sync = true;                           // read ffn_inp at the topk callback (1 stop per layer)
     bool warned_no_inp = false;
 

@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 
 #include <chrono>
+#include <sys/sysctl.h>
 #include <cstdio>
 
 Engine::~Engine() {
@@ -20,6 +21,15 @@ bool Engine::open(int n_ctx, std::string & err) {
         fc.chunk_bytes = (uint64_t) o.chunk_mb << 20;
         fc.cache_per_layer = o.cache;
         fc.pin = o.pin;
+        if (o.cache <= 0 && o.pin_gb != 0) {   // default: pin an LFU set sized to a share of RAM
+            uint64_t ram = 0; size_t len = sizeof ram;
+            sysctlbyname("hw.memsize", &ram, &len, nullptr, 0);
+            const double budget = o.pin_gb > 0 ? o.pin_gb * 1e9 : ram / 4.0;
+            const double per_layer = (double) map.n_layer * map.expert_bytes(0, 0);
+            const int n = per_layer > 0 ? (int) (budget / per_layer) : 0;
+            if (n >= 1 && n < map.n_expert) { fc.cache_per_layer = n; fc.pin = true; }
+        }
+        pinned_per_layer = fc.pin ? fc.cache_per_layer : 0;
         fc.zero_copy = o.io_advise;
         fc.prefault = o.prefault;
         fc.cancel = o.cancel;
@@ -77,6 +87,7 @@ bool Engine::open(int n_ctx, std::string & err) {
         hook.pg_m2 = o.pregate_m2;
         hook.pg_stats = o.pregate_stats || o.pregate_dry;
         hook.one_sync = !o.two_sync;
+        hook.prefetch_first = o.prefetch_first;
     }
 
     cparams = llama_context_default_params();
