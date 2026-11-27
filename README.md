@@ -20,6 +20,8 @@
 
 ramgod streams a MoE model's experts from the SSD as they are needed. On an 8 GB MacBook it runs **gpt-oss-20b (11.6 GB) at 3.7 tokens/s** (5.1× llama.cpp) and **Qwen3-30B-A3B (18.6 GB) at 3.5 tokens/s** (3.2×). Both models are larger than the machine's RAM, and with default settings llama.cpp can't run either one. The output is the same as llama.cpp's: llama.cpp still does all the math, ramgod only decides *when and how* the weights get from the SSD into RAM.
 
+> **Is it for you?** ramgod helps when a MoE model is **bigger than your free RAM**. If the model fits (say gpt-oss-20b on a 16 GB+ Mac), use plain llama.cpp: with all of the model on the GPU it's much faster than anything that has to read from the SSD. On a small Mac the usual alternative is a much smaller quantization (2–3 bit) that fits, which costs answer quality; ramgod runs the 4-bit model as published.
+
 ## Results
 
 <p align="center">
@@ -114,8 +116,34 @@ ramgod works with any llama.cpp MoE architecture whose graph exposes `ffn_inp-<l
 
 - **macOS on Apple Silicon only** for now. It relies on the unified buffer cache, `F_RDADVISE` and Metal.
 - Speeds above are single-sequence decoding. Prompt processing is also faster than llama.cpp's (gpt-oss, 13-token prompt: 2.6 s vs 11 s), but long prompts haven't been optimized.
-- It's built and tested against **llama.cpp 1.0.0 (Homebrew build 12359)**. ramgod relies on llama.cpp's internal tensor names, so other versions may need small changes.
+- It's built and tested against **llama.cpp 1.0.0 (Homebrew build 12359)**. ramgod relies on llama.cpp's internal tensor names, so a future llama.cpp may break it; see [Troubleshooting](#troubleshooting).
+- Tested on one machine (an 8 GB M1). Numbers from other Macs are very welcome: `python3 scripts/engine_ab.py --model MODEL --rounds 3` prints a table to paste into an issue.
 - Results depend heavily on free RAM. Benchmarks were run with a terminal plus the benchmark itself open.
+
+## Troubleshooting
+
+**`make` prints "note: building against llama.cpp build N, commit X; ramgod is tested with build 12359, commit b1b770d90".** Other builds usually work. ramgod checks at run time whether it could hook the model.
+
+**`ramgod run` warns "ramgod couldn't hook this model".** Either the model's architecture isn't covered (see Supported models), or your llama.cpp is newer and renamed the graph tensors ramgod hooks. To use the tested llama.cpp instead of Homebrew's, build it once (about a minute, libraries only) and point `make` at it:
+
+```sh
+brew install cmake
+git clone --depth 1 --branch b12359 https://github.com/ggml-org/llama.cpp ~/llama.cpp-ramgod
+cmake -S ~/llama.cpp-ramgod -B ~/llama.cpp-ramgod/build -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX=$HOME/llama.cpp-ramgod/install -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+  -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_APP=OFF
+cmake --build ~/llama.cpp-ramgod/build -j && cmake --install ~/llama.cpp-ramgod/build
+make clean && make LLAMA=$HOME/llama.cpp-ramgod/install GGML=$HOME/llama.cpp-ramgod/install
+```
+
+If Homebrew's llama.cpp works for you, `brew pin llama.cpp` keeps `brew upgrade` from replacing it.
+
+**Slow?** Close memory-hungry apps, keep the Mac plugged in (Low Power Mode halves the speed), and check `steady ... tok/s` and `wait split` in `ramgod run`'s stats.
+
+## Related work
+
+- [colibri](https://github.com/JustVugg/colibri) also streams MoE experts from disk, with its own pure-C engine. It targets very large models (up to trillions of parameters) on Linux and Windows PCs with plenty of RAM and GPUs, and supports far more models and hardware than ramgod. On this 8 GB M1, with the same Qwen3-30B-A3B GGUF and prompt, alternating runs: colibri 1.7 tok/s at its best setting and 7.1–7.5 s for the prompt, ramgod 3.4–3.5 tok/s and 3.2 s. Its expert cache is the process's own memory, which macOS compresses and swaps on an 8 GB machine, so larger caches were slower there (0.4–0.9 tok/s). Details: [HANDOFF.md](docs/HANDOFF.md#step-11-checked-against-colibri-nothing-new-beat-the-default-2026-11-27).
+- llama.cpp's own options for this case, `--n-cpu-moe` with mmap (the baseline above), `--moe-cache-mib` and `--lazy`, are compared in [the benchmark notes](docs/HANDOFF.md#step-5-fairness-checks--tuning-sweep-2026-11-26-evening).
 
 ## Repository layout
 

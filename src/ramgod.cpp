@@ -41,9 +41,15 @@ static void check_hooked(Engine & e) {
     static bool warned = false;
     if (warned || e.o.mode == Mode::none || e.hook.calls > 0) return;
     warned = true;
-    fprintf(stderr, "warning: no 'ffn_moe_topk-<layer>' tensors seen for %s; expert streaming is inactive and this runs "
-                    "at plain llama.cpp speed. Please open an issue with `ramgod run -m MODEL --dump-nodes -v` output.\n",
-            e.map.arch.c_str());
+    fprintf(stderr, "warning: ramgod couldn't hook this model (no 'ffn_moe_topk-<layer>' tensors seen for %s), so expert "
+                    "streaming is off and it runs at plain llama.cpp speed.\n", e.map.arch.c_str());
+    // commit hashes are recorded at different lengths (Homebrew 9, a shallow clone 7): compare the common prefix
+    const size_t n = std::min(strlen(RAMGOD_LLAMA_COMMIT), strlen(RAMGOD_TESTED_LLAMA));
+    if (n < 7 || strncmp(RAMGOD_LLAMA_COMMIT, RAMGOD_TESTED_LLAMA, n) != 0)
+        fprintf(stderr, "         ramgod was built against llama.cpp commit %s but is tested with commit %s (build 12359); a newer "
+                        "llama.cpp may have renamed its graph tensors. See README.md, Troubleshooting.\n", RAMGOD_LLAMA_COMMIT, RAMGOD_TESTED_LLAMA);
+    else
+        fprintf(stderr, "         Please open an issue with the output of `ramgod run -m MODEL --dump-nodes -v`.\n");
 }
 
 // Feeds tokens in n_batch-sized pieces. Returns false on failure.

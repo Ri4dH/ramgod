@@ -232,6 +232,10 @@ The predictor applies layer L+1's router to layer L's hidden state, which misses
 - Held-out recall@4: text 83.8% → 87.0%; decoded tokens 84.4% → 87.3% (trained on text + chat; chat alone 87.0%). Adding layer L's own routing as features: +0.1, dropped. Text-only training gave only +0.8 points in real decoding.
 - Engine A/Bs (gpt-oss, 3 rounds each, Claude open): built-in prompt 48 tokens 4.25 → 4.09 (recall 87.0 → 88.0%); held-out "sky blue" prompt 96 tokens **3.92 → 4.23** (86.4 → 87.6%, won 3/3); fresh "adopting a dog" prompt 96 tokens **4.65 → 4.76** (88.3 → 90.1%, won 2/3, 5% fewer bytes). Net: small, +0–8%, recall +1–1.8 points every time. Kept as an optional per-model step; not trained for Qwen3 (pregate is off there).
 
+## Step 14: release hardening for a Show HN (2026-11-27)
+- **llama.cpp version:** `make` reads the commit from `$(LLAMA)/lib/cmake/llama/llama-config.cmake` and prints a note unless it's the tested one (b1b770d90, build 12359). Compared by commit prefix: the build number is a git commit count (a shallow clone says 1) and the hash length differs (Homebrew 9 characters, a shallow clone 7). If the hook never fires, ramgod's run-time warning now names the llama.cpp mismatch. README → Troubleshooting builds the tested llama.cpp from source (libraries only, ~1 min, needs cmake) and `make LLAMA=... GGML=...`; verified end to end, ramgod 3.44 tok/s on that build.
+- README: an "Is it for you?" note (use plain llama.cpp when the model fits in RAM), a Related work section (colibri, with the same-Mac numbers from step 11), a call for numbers from other Macs. GitHub description updated to 3–5×.
+
 ## Next steps
 1. ~~**Clean baseline.**~~ Done.
 2. ~~**Expert routing trace.**~~ Done.
