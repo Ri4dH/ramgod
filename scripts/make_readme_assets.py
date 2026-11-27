@@ -7,7 +7,7 @@
   time-*.svg   where one token's time goes: compute vs waiting on the SSD
   how-*.svg    diagram of the per-layer pipeline (not to scale)
 
-Usage: python3 scripts/make_readme_assets.py --ab docs/reports/ab-20261127-012238 --pieces docs/images/race-text.json
+Usage: python3 scripts/make_readme_assets.py --ab docs/reports/ab-20261127-121259 --pieces docs/images/race-text.json
 """
 from __future__ import annotations
 
@@ -277,7 +277,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ab", type=Path, required=True, help="gpt-oss A/B run directory (llama.cpp + default)")
     ap.add_argument("--pieces", type=Path, required=True, help="ramgod run JSON containing generated pieces")
-    ap.add_argument("--qwen", default="0.91,3.04", help="Qwen3 llama.cpp,ramgod tok/s (from its A/B report)")
+    ap.add_argument("--qwen", default="1.12,3.54", help="Qwen3 llama.cpp,ramgod tok/s (from its A/B report)")
     a = ap.parse_args()
     runs = load_ab(a.ab)
     llama, ram = median_run(runs["llama"]), median_run(runs["ramgod"])
