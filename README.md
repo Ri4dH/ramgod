@@ -1,22 +1,54 @@
-# ramgod
+<h1 align="center">ramgod</h1>
 
-**Run Mixture-of-Experts LLMs that are bigger than your RAM on a Mac, 2–4× faster than llama.cpp.**
+<p align="center"><b>Run Mixture-of-Experts LLMs that are bigger than your RAM on a Mac, 2–4× faster than llama.cpp.</b></p>
 
-ramgod streams a MoE model's experts from the SSD as they are needed. On an 8 GB MacBook it runs **gpt-oss-20b (11.6 GB)** and **Qwen3-30B-A3B (18.6 GB)** at 2.3–2.6 tokens/s. The output is the same as llama.cpp's: llama.cpp still does all the math, ramgod only decides *when and how* the weights get from the SSD into RAM.
+<p align="center">
+  <img alt="macOS Apple Silicon" src="https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple&logoColor=white">
+  <img alt="built on llama.cpp" src="https://img.shields.io/badge/built%20on-llama.cpp-8A2BE2">
+  <img alt="models" src="https://img.shields.io/badge/tested-gpt--oss--20b%20%7C%20Qwen3--30B--A3B-blue">
+  <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial-orange"></a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/race-dark.svg">
+    <img src="docs/images/race-light.svg" alt="Animated side-by-side replay: llama.cpp and ramgod generating the same answer with gpt-oss-20b on an 8 GB M1; ramgod finishes 48 tokens in 14 s, by which time llama.cpp has produced 11" width="900">
+  </picture>
+</p>
+
+<p align="center"><sub>Real-time replay of measured per-token timings from one A/B run (gpt-oss-20b, 11.6 GB, on an 8 GB M1). Both produce the same text.</sub></p>
+
+ramgod streams a MoE model's experts from the SSD as they are needed. On an 8 GB MacBook it runs **gpt-oss-20b (11.6 GB) at 3.5 tokens/s** and **Qwen3-30B-A3B (18.6 GB) at 2.6 tokens/s**. Both models are larger than the machine's RAM, and with default settings llama.cpp can't run either one. The output is the same as llama.cpp's: llama.cpp still does all the math, ramgod only decides *when and how* the weights get from the SSD into RAM.
+
+## Results
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-dark.svg">
+    <img src="docs/images/speed-light.svg" alt="Bar chart of tokens per second: gpt-oss-20b, llama.cpp 1.02 vs ramgod 3.46 (3.4x); Qwen3-30B-A3B, llama.cpp 1.16 vs ramgod 2.57 (2.2x); llama.cpp default settings fail on both" width="860">
+  </picture>
+</p>
 
 | 8 GB M1, macOS 26, same prompt, greedy | gpt-oss-20b Q4_K_M (11.6 GB) | Qwen3-30B-A3B-Instruct-2507 Q4_K_M (18.6 GB) |
 |---|---:|---:|
 | llama.cpp, default settings | fails (out of GPU memory) | fails (out of GPU memory) |
-| llama.cpp, best settings found¹ | 0.62–0.82 tok/s | 1.16 tok/s |
-| **ramgod** | **2.33–2.49 tok/s (2.8–4.0×)** | **2.57 tok/s (2.2×)** |
+| llama.cpp, best settings found¹ | 1.02 tok/s | 1.16 tok/s |
+| **ramgod** | **3.46 tok/s (3.4×)** | **2.57 tok/s (2.2×)** |
 
 ¹ `-ngl 99 --n-cpu-moe 99 --repack 0 -lm mmap` (attention on the GPU, experts on the CPU from the memory-mapped file). llama.cpp's own `--moe-cache-mib` was slower and `--lazy on` made no difference. See [the benchmark notes](docs/HANDOFF.md#step-5-fairness-checks--tuning-sweep-2026-11-26-evening).
 
-Each row is the median of alternating back-to-back runs ([`scripts/engine_ab.py`](scripts/engine_ab.py), raw tables in [`docs/reports/`](docs/reports/)). The ranges come from separate A/B sessions: absolute speed moves ±25% with the machine's free RAM, and the ratio stays at 2.8–4×. The best single ramgod runs reached 3.0–3.45 tok/s on gpt-oss.
+Each number is the median of alternating back-to-back runs ([`scripts/engine_ab.py`](scripts/engine_ab.py), raw tables in [`docs/reports/`](docs/reports/)). The gpt-oss numbers come from a clean machine (only a terminal open). The Qwen3 numbers were measured with other apps running. Absolute speed moves ±25% with free RAM, and in every A/B session the gpt-oss ratio was 2.8–4×.
 
 ## Why it's faster
 
 A MoE model only uses a few experts per token (gpt-oss-20b: 4 of 32 per layer), so a model larger than RAM *can* run well, as long as the right experts are in RAM at the right time. llama.cpp leaves that to the operating system: the expert weights are memory-mapped, and every missing 16 KB page is a separate page fault. That reads the SSD at ~0.4 GB/s, while the same SSD does **4.3 GB/s** with large parallel reads.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/time-dark.svg">
+    <img src="docs/images/time-light.svg" alt="Stacked bars of seconds per token: both spend 0.13 s computing; llama.cpp waits 0.85 s on page faults, ramgod waits 0.16 s" width="860">
+  </picture>
+</p>
 
 ramgod hooks llama.cpp's per-layer router output (the `ffn_moe_topk` tensor) and, before each layer's experts run:
 
@@ -24,9 +56,12 @@ ramgod hooks llama.cpp's per-layer router output (the `ffn_moe_topk` tensor) and
 2. **Predicts the next layer's experts and prefetches them** while the current layer computes ("pre-gating"). It applies layer L+1's router to layer L's hidden state, which finds **87–89% of the experts the next layer will pick**. This is on by default for models with large experts (gpt-oss: +10–17%) and off for small ones, where it doesn't pay.
 3. **Keeps every cached expert a clean page of the model file.** On an 8 GB machine, an engine-owned cache gets compressed and swapped by macOS (10 GB swapped out in one test). File pages are dropped for free, so ramgod never swaps.
 
-```
-token ─► attention (GPU) ─► router L ─► [ramgod: read missing experts of L ║ predict + prefetch L+1] ─► experts L (CPU) ─► …
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-dark.svg">
+    <img src="docs/images/how-light.svg" alt="Diagram: per layer, llama.cpp interleaves expert compute with many small page-fault reads; ramgod does one short parallel read, runs the experts at full speed, and prefetches the next layer's predicted experts in the background" width="860">
+  </picture>
+</p>
 
 The full engineering log, including everything that *didn't* work and why (LFU steering, `mlock` pinning, an anonymous expert cache, 2-layer lookahead, prefaulting, thread counts), is in [docs/HANDOFF.md](docs/HANDOFF.md).
 
@@ -84,7 +119,7 @@ ramgod works with any llama.cpp MoE architecture whose graph exposes `ffn_inp-<l
 | `tests/` | C++ tests against a synthetic MoE GGUF, Python tests for the simulators |
 | `scripts/` | benchmarks (`engine_ab.py`, `offload_bench.py`) and research tools (`expert_trace.cpp`, `expert_analyze.py`, `expert_sim.py`) |
 | `data/` | expert-routing traces of gpt-oss-20b (`traces/`); the sample texts they came from are recreated by `scripts/fetch_sample_texts.sh` |
-| `docs/` | `HANDOFF.md` (engineering log), `reports/` (benchmark results) |
+| `docs/` | `HANDOFF.md` (engineering log), `reports/` (benchmark results), `images/` (README figures, made by `scripts/make_readme_assets.py` from real runs) |
 
 ## License
 

@@ -68,9 +68,11 @@ static std::string apply_template(const llama_model * model, const std::vector<l
 struct Printer {
     bool show_reasoning = true, quiet = false;
     std::string channel, header, final_text;
+    std::vector<std::string> pieces;   // every generated token's text, markers included (for --json)
     enum { body, in_header, in_channel } state = body;
 
     void put(const std::string & p, bool is_special) {
+        pieces.push_back(p);
         if (is_special) {
             if (p == "<|channel|>") { state = in_channel; channel.clear(); return; }
             if (p == "<|message|>") { state = body; if (!quiet && channel == "analysis" && show_reasoning) printf("\033[2m"); return; }
@@ -111,7 +113,18 @@ static int cmd_bench_fetch(const Opts & o, const ExpertMap & m) {
 }
 
 // ---------------------------------------------------------------- run (benchmark)
-static void report(const Opts & o, Engine & e, int n_prompt, double prefill_s, const std::vector<double> & tok_s,
+static std::string json_str(const std::string & s) {
+    std::string o = "\"";
+    for (unsigned char c : s) {
+        if (c == '"' || c == '\\') { o += '\\'; o += (char) c; }
+        else if (c == '\n') o += "\\n";
+        else if (c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", c); o += b; }
+        else o += (char) c;
+    }
+    return o + "\"";
+}
+
+static void report(const Opts & o, Engine & e, const std::vector<std::string> & pieces, int n_prompt, double prefill_s, const std::vector<double> & tok_s,
                    const SysSnapshot & s1, const SysSnapshot & s2, const FetchStats & f1, const FetchStats & f2) {
     const size_t skip = tok_s.size() > 4 ? 2 : 0;   // first tokens: cold KV, shader compiles
     double steady = 0;
@@ -167,6 +180,8 @@ static void report(const Opts & o, Engine & e, int n_prompt, double prefill_s, c
       << ", \"faults_per_token\": " << faults << ", \"user_s_per_token\": " << user << ", \"sys_s_per_token\": " << sys
       << ", \"swapout_mb\": " << swapout_mb << ", \"compressed_mb\": " << compress_mb << ", \"token_s\": [";
     for (size_t i = 0; i < tok_s.size(); i++) j << (i ? ", " : "") << tok_s[i];
+    j << "], \"pieces\": [";
+    for (size_t i = 0; i < pieces.size(); i++) j << (i ? ", " : "") << json_str(pieces[i]);
     j << "]}\n";
 }
 
@@ -200,7 +215,7 @@ static int cmd_run(const Opts & o, const ExpertMap & m) {
     }
     llama_sampler_free(smpl);
     if (!o.quiet) printf("\033[0m\n");
-    report(o, e, (int) toks.size(), prefill_s, tok_s, s1, SysSnapshot::take(), f1, e.fetch_stats());
+    report(o, e, pr.pieces, (int) toks.size(), prefill_s, tok_s, s1, SysSnapshot::take(), f1, e.fetch_stats());
     return 0;
 }
 
