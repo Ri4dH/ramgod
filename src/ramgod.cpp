@@ -9,6 +9,7 @@
 #include "engine.h"
 #include "sysstats.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -103,10 +104,12 @@ static void quiet_log(ggml_log_level level, const char * text, void *) {
 static int cmd_bench_fetch(const Opts & o, const ExpertMap & m) {
     printf("expert = %.2f MB in %zu slices; random experts, page cache bypassed, %.0f s per config\n",
            m.expert_bytes(0, 0) / 1e6, m.slices[0][0].size(), o.bench_s);
-    printf("%8s %10s %10s\n", "threads", "chunk", "GB/s");
-    for (uint64_t chunk : {1ull << 20, 4ull << 20, 8ull << 20})
-        for (int th : {1, 2, 4, 8}) {
-            printf("%8d %8llu MB %10.2f\n", th, (unsigned long long) (chunk >> 20), bench_expert_reads(m, th, chunk, o.bench_s));
+    printf("%8s %10s %12s %12s\n", "threads", "chunk", "pread GB/s", "advise GB/s");
+    for (uint64_t chunk : {1ull << 20, 2ull << 20, 4ull << 20})
+        for (int th : {4, 8, 16, 32}) {
+            const double a = bench_expert_reads(m, th, chunk, o.bench_s, false);
+            const double b = bench_expert_reads(m, th, chunk, o.bench_s, true);
+            printf("%8d %8llu MB %12.2f %12.2f\n", th, (unsigned long long) (chunk >> 20), a, b);
             fflush(stdout);
         }
     return 0;
@@ -149,6 +152,10 @@ static void report(const Opts & o, Engine & e, const std::vector<std::string> & 
     fprintf(stderr, "   pageins %.0f MB/token | during generation: swap out %.0f MB, compressed %.0f MB (system-wide)\n",
             pagein_mb, swapout_mb, compress_mb);
     if (e.fetcher || e.cache)
+        fprintf(stderr, "   SSD busy %.3f s/token (%.0f%% of the token, %.2f GB/s while busy)\n", (f2.io_busy_s - f1.io_busy_s) / nt,
+                tps ? 100.0 * (f2.io_busy_s - f1.io_busy_s) / nt * tps : 0.0,
+                f2.io_busy_s > f1.io_busy_s ? (f2.bytes_read - f1.bytes_read) / 1e9 / (f2.io_busy_s - f1.io_busy_s) : 0.0);
+    if (e.fetcher || e.cache)
         fprintf(stderr, "   fetch: %.0f MB/token read, %.3f s/token waiting, expert hit rate %.1f%%, %llu prefetched, prefault %s\n",
                 fetch_mb, wait, hit * 100, (unsigned long long) (f2.experts_prefetched - f1.experts_prefetched),
                 !e.fetcher ? "n/a" : !o.prefault ? "off" : e.fetcher->has_model_base() ? "on" : "on but llama.cpp mapping not found");
@@ -164,6 +171,9 @@ static void report(const Opts & o, Engine & e, const std::vector<std::string> & 
         fprintf(stderr, "   hook/token: topk readback %.1f ms, hidden readback %.1f ms, predict %.1f ms, prefetch issue %.1f ms\n",
                 h.t_topk_read * 1e3 / nt, h.t_inp_read * 1e3 / nt, h.t_inp_rank * 1e3 / nt, h.t_inp_prefetch * 1e3 / nt);
     }
+    if (e.fetcher)
+        fprintf(stderr, "   compute between layers: %.3f s/token (%.2f ms per layer: experts on CPU + next attention on GPU)\n",
+                h.t_between / nt, h.t_between / nt / (e.map.n_layer - 1) * 1e3);
     if (e.cache)
         fprintf(stderr, "   own cache: %d experts/layer, %.2f GB resident\n", o.cache, e.cache->resident_bytes() / 1e9);
     if (h.bad) fprintf(stderr, "   warning: %llu unexpected router tensors\n", (unsigned long long) h.bad);
@@ -176,7 +186,7 @@ static void report(const Opts & o, Engine & e, const std::vector<std::string> & 
       << ", \"prefault\": " << (o.prefault ? "true" : "false") << ", \"moe_cache_mib\": " << o.moe_cache_mib << ", \"lazy\": " << o.lazy << ", \"threads\": " << e.cparams.n_threads
       << ", \"load_s\": " << e.load_s << ", \"prompt_tokens\": " << n_prompt << ", \"prefill_s\": " << prefill_s
       << ", \"tokens\": " << tok_s.size() << ", \"steady_tok_s\": " << tps << ", \"pagein_mb_per_token\": " << pagein_mb
-      << ", \"fetch_mb_per_token\": " << fetch_mb << ", \"fetch_wait_s_per_token\": " << wait << ", \"expert_hit_rate\": " << hit
+      << ", \"fetch_mb_per_token\": " << fetch_mb << ", \"fetch_wait_s_per_token\": " << wait << ", \"io_busy_s_per_token\": " << (f2.io_busy_s - f1.io_busy_s) / nt << ", \"expert_hit_rate\": " << hit
       << ", \"faults_per_token\": " << faults << ", \"user_s_per_token\": " << user << ", \"sys_s_per_token\": " << sys
       << ", \"swapout_mb\": " << swapout_mb << ", \"compressed_mb\": " << compress_mb << ", \"token_s\": [";
     for (size_t i = 0; i < tok_s.size(); i++) j << (i ? ", " : "") << tok_s[i];
@@ -201,6 +211,27 @@ static int cmd_run(const Opts & o, const ExpertMap & m) {
     const FetchStats f1 = e.fetch_stats();
     if (!o.quiet) { printf("%s", o.prompt.c_str()); fflush(stdout); }
 
+    if (o.compute_floor > 0) {   // decode one token repeatedly at the same position: experts resident + mapped
+        llama_token id = llama_sampler_sample(make_sampler(o), e.ctx, -1);
+        const llama_pos pos = (llama_pos) toks.size();
+        llama_memory_t mem = llama_get_memory(e.ctx);
+        std::vector<double> ts;
+        const double between0 = e.hook.t_between;
+        const FetchStats fa = e.fetch_stats();
+        for (int i = 0; i < o.compute_floor; i++) {
+            const auto t0 = Clock::now();
+            if (llama_decode(e.ctx, llama_batch_get_one(&id, 1)) != 0) { fprintf(stderr, "decode failed\n"); return 1; }
+            ts.push_back(since(t0));
+            llama_memory_seq_rm(mem, 0, pos, -1);
+        }
+        const FetchStats fb = e.fetch_stats();
+        std::sort(ts.begin(), ts.end());
+        fprintf(stderr, "compute floor: same token decoded %d times: median %.3f s (min %.3f) = %.2f tok/s; "
+                        "between-layer %.2f ms/layer; %.0f MB read after the first\n",
+                o.compute_floor, ts[ts.size() / 2], ts[0], 1 / ts[ts.size() / 2],
+                (e.hook.t_between - between0) / o.compute_floor / (m.n_layer - 1) * 1e3, (fb.bytes_read - fa.bytes_read) / 1e6);
+        return 0;
+    }
     llama_sampler * smpl = make_sampler(o);
     Printer pr;
     pr.quiet = o.quiet;

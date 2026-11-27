@@ -12,6 +12,7 @@
 #include "expert_map.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -31,6 +32,7 @@ struct FetchStats {
     uint64_t bytes_read = 0;          // read from SSD by the workers
     uint64_t chunks = 0;
     double wait_s = 0;                // time fetch() spent blocked
+    double io_busy_s = 0;             // time with at least one read in flight
 };
 
 struct FetchConfig {
@@ -42,6 +44,7 @@ struct FetchConfig {
     bool pin = false;                    // mlock() the admitted experts (clean file pages, never swapped)
     bool zero_copy = false;              // workers read with F_RDADVISE (no copy to user space) instead of pread
     bool prefault = true;                // touch read pages through llama.cpp's mapping (see set_model_base)
+    int touch_threads = 2;               // threads doing that touching
 };
 
 class Fetcher {
@@ -93,6 +96,12 @@ private:
     const uint8_t * mapping_ = nullptr;
     std::atomic<const uint8_t *> model_base_{nullptr};
     std::atomic<uint64_t> touch_sink_{0};
+    void toucher();
+    std::mutex touch_mu_;
+    std::condition_variable touch_cv_;
+    std::deque<std::pair<uint64_t, uint64_t>> touch_q_;
+    bool touch_stop_ = false;
+    std::vector<std::thread> touchers_;
     size_t page_ = 16384;
 
     std::mutex mu_;
@@ -110,8 +119,11 @@ private:
     std::vector<uint8_t> admitted_;
     std::vector<int> n_admitted_;
     uint64_t tick_ = 0;
+    int reading_ = 0;
+    std::chrono::steady_clock::time_point busy_since_;
 };
 
 // Raw SSD read rate for whole experts read at random, page cache bypassed (F_NOCACHE).
 // Returns GB/s.
-double bench_expert_reads(const ExpertMap & map, int threads, uint64_t chunk_bytes, double seconds);
+// advise: read with F_RDADVISE into the page cache (the engine's zero-copy path) instead of F_NOCACHE pread.
+double bench_expert_reads(const ExpertMap & map, int threads, uint64_t chunk_bytes, double seconds, bool advise = false);

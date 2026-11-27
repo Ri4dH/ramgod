@@ -12,9 +12,10 @@ CORE   := src/engine.cpp src/hook.cpp src/options.cpp src/fetcher.cpp src/expert
 HEADERS := $(wildcard src/*.h)
 
 .PHONY: all trace test clean
-all: build/ramgod
+BIN ?= build/ramgod
+all: $(BIN)
 
-build/ramgod: src/ramgod.cpp $(CORE) $(HEADERS) | build
+$(BIN): src/ramgod.cpp $(CORE) $(HEADERS) | build
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) src/ramgod.cpp $(CORE) -o $@ $(LDFLAGS) $(LDLIBS)
 
 # research tool: log which experts each layer picks (see docs/HANDOFF.md, step 2)

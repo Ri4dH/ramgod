@@ -34,6 +34,12 @@ Fetcher::~Fetcher() {
     }
     cv_.notify_all();
     for (auto & t : workers_) t.join();
+    {
+        std::lock_guard<std::mutex> lk(touch_mu_);
+        touch_stop_ = true;
+    }
+    touch_cv_.notify_all();
+    for (auto & t : touchers_) t.join();
     if (mapping_) munmap((void *) mapping_, map_.file_bytes);
     if (fd_ >= 0) close(fd_);
 }
@@ -55,6 +61,8 @@ bool Fetcher::open(std::string & err) {
     admitted_.assign(n_all, 0);
     n_admitted_.assign(map_.n_layer, 0);
     for (int i = 0; i < cfg_.threads; i++) workers_.emplace_back([this] { worker(); });
+    if (cfg_.prefault)
+        for (int i = 0; i < cfg_.touch_threads; i++) touchers_.emplace_back([this] { toucher(); });
     return true;
 }
 
@@ -75,8 +83,12 @@ double Fetcher::resident_fraction(int layer, int expert) {
 std::vector<Fetcher::Job> Fetcher::plan(int layer, int expert, const std::shared_ptr<Batch> & b) {
     std::vector<Job> jobs;
     thread_local std::vector<uint8_t> vec_;   // mincore output; plan() needs no lock
+    // Split a range into equal pieces of at most chunk_bytes (page-aligned), so a burst spreads evenly
+    // over the I/O threads instead of leaving a small tail piece (4.4 MB -> 3 x 1.5 MB, not 4 + 0.4).
     auto emit = [&](uint64_t a, uint64_t end) {
-        for (uint64_t o = a; o < end; o += cfg_.chunk_bytes) jobs.push_back({o, std::min(cfg_.chunk_bytes, end - o), b, Job::read, cfg_.zero_copy});
+        const uint64_t len = end - a, n = (len + cfg_.chunk_bytes - 1) / cfg_.chunk_bytes;
+        const uint64_t piece = std::max<uint64_t>(page_, (len / n + page_ - 1) / page_ * page_);
+        for (uint64_t o = a; o < end; o += piece) jobs.push_back({o, std::min(piece, end - o), b, Job::read, cfg_.zero_copy});
     };
     for (const auto & r : map_.slices[layer][expert]) {
         if (!mapping_) { emit(r.offset, r.offset + r.bytes); continue; }
@@ -295,6 +307,10 @@ void Fetcher::worker() {
             cv_.notify_all();
             continue;
         }
+        {   // SSD-busy accounting: time during which at least one read is in flight
+            std::lock_guard<std::mutex> lk(mu_);
+            if (reading_++ == 0) busy_since_ = Clock::now();
+        }
         bool ok;
         if (job.zero_copy) {
             // F_RDADVISE fills the page cache without copying to user space. On APFS it returns
@@ -306,20 +322,38 @@ void Fetcher::worker() {
         } else {
             ok = pread_full(fd_, buf.data(), job.bytes, job.offset);
         }
-        // Touch the freshly read pages through llama.cpp's own mapping, so its compute threads don't
-        // take the (soft) page faults later: they happen here, in parallel and often off the critical path.
-        const uint8_t * base = model_base_.load(std::memory_order_acquire);
-        if (ok && cfg_.prefault && base) {
-            uint64_t sum = 0;
-            for (uint64_t o = (job.offset + page_ - 1) / page_ * page_; o < job.offset + job.bytes; o += page_)
-                sum += *(const volatile uint8_t *) (base + o);
-            touch_sink_ += sum;
-        }
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (ok) { stats_.bytes_read += job.bytes; stats_.chunks++; }
+            if (--reading_ == 0) stats_.io_busy_s += seconds_since(busy_since_);
         }
         if (--job.batch->remaining == 0) finish(job.batch);
+        // After signalling completion, hand the freshly read range to the toucher threads: they touch each
+        // page through llama.cpp's own mapping, so its compute threads don't take the soft page faults.
+        // For prefetched experts that happens well before use; the I/O threads go straight back to reading.
+        if (ok && cfg_.prefault && model_base_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(touch_mu_);
+            touch_q_.push_back({job.offset, job.bytes});
+            touch_cv_.notify_one();
+        }
+    }
+}
+
+void Fetcher::toucher() {
+    for (;;) {
+        std::pair<uint64_t, uint64_t> r;
+        {
+            std::unique_lock<std::mutex> lk(touch_mu_);
+            touch_cv_.wait(lk, [&] { return touch_stop_ || !touch_q_.empty(); });
+            if (touch_stop_) return;
+            r = touch_q_.front();
+            touch_q_.pop_front();
+        }
+        const uint8_t * base = model_base_.load(std::memory_order_acquire);
+        uint64_t sum = 0;
+        for (uint64_t o = (r.first + page_ - 1) / page_ * page_; o < r.first + r.second; o += page_)
+            sum += *(const volatile uint8_t *) (base + o);
+        touch_sink_ += sum;
     }
 }
 
@@ -328,7 +362,7 @@ FetchStats Fetcher::stats() {
     return stats_;
 }
 
-double bench_expert_reads(const ExpertMap & map, int threads, uint64_t chunk_bytes, double seconds) {
+double bench_expert_reads(const ExpertMap & map, int threads, uint64_t chunk_bytes, double seconds, bool advise) {
     std::atomic<uint64_t> total{0};
     std::atomic<bool> stop{false};
     std::vector<std::thread> ts;
@@ -336,7 +370,7 @@ double bench_expert_reads(const ExpertMap & map, int threads, uint64_t chunk_byt
         ts.emplace_back([&, t] {
             const int fd = ::open(map.path.c_str(), O_RDONLY);
             if (fd < 0) return;
-            fcntl(fd, F_NOCACHE, 1);
+            if (!advise) fcntl(fd, F_NOCACHE, 1);
             std::vector<uint8_t> buf(chunk_bytes);
             std::mt19937 rng(1234 + t);
             while (!stop) {
@@ -344,7 +378,12 @@ double bench_expert_reads(const ExpertMap & map, int threads, uint64_t chunk_byt
                 for (const auto & r : map.slices[l][e]) {
                     for (uint64_t o = 0; o < r.bytes && !stop; o += chunk_bytes) {
                         const uint64_t n = std::min(chunk_bytes, r.bytes - o);
-                        if (pread_full(fd, buf.data(), n, r.offset + o)) total += n;
+                        if (advise) {   // same path as the engine's zero-copy reads
+                            radvisory ra{(off_t) (r.offset + o), (int) n};
+                            if (fcntl(fd, F_RDADVISE, &ra) == 0) total += n;
+                        } else if (pread_full(fd, buf.data(), n, r.offset + o)) {
+                            total += n;
+                        }
                     }
                 }
             }

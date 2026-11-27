@@ -6,6 +6,7 @@
 #include <cstdio>
 
 Engine::~Engine() {
+    fetcher.reset();   // stop I/O and toucher threads before llama.cpp unmaps the model they touch
     if (ctx) llama_free(ctx);
     if (pool_) pool_free_(pool_);
     if (model) llama_model_free(model);
@@ -72,6 +73,7 @@ bool Engine::open(int n_ctx, std::string & err) {
         hook.pg_ahead = o.pregate_ahead;
         hook.pg_m2 = o.pregate_m2;
         hook.pg_stats = o.pregate_stats || o.pregate_dry;
+        hook.one_sync = !o.two_sync;
     }
 
     cparams = llama_context_default_params();

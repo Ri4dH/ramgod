@@ -73,10 +73,22 @@ static void dump_node(Hook * h, const ggml_tensor * t, const char * name) {
     if (!strcmp(name, "result_output")) h->dump = false;
 }
 
+// Finds layer L's residual stream (ffn_inp-L) among the ancestors of its router output
+// (topk <- argsort <- probs <- logits <- norm-mul <- rms_norm <- ffn_inp). Its memory is still live
+// there because the residual add at the end of the layer consumes it.
+static ggml_tensor * find_ffn_inp(ggml_tensor * t, const char * want, int depth = 0) {
+    if (!t || depth > 10) return nullptr;
+    if (strcmp(ggml_get_name(t), want) == 0) return t;
+    for (int i = 0; i < GGML_MAX_SRC; i++)
+        if (ggml_tensor * r = find_ffn_inp(t->src[i], want, depth + 1)) return r;
+    return nullptr;
+}
+
 bool hook_eval_cb(ggml_tensor * t, bool ask, void * ud) {
     auto * h = (Hook *) ud;
     const char * name = ggml_get_name(t);
-    const bool is_inp = h->pg && strncmp(name, "ffn_inp-", 8) == 0;
+    // with one_sync the hidden state is read at the topk callback instead of its own stop
+    const bool is_inp = h->pg && !h->one_sync && strncmp(name, "ffn_inp-", 8) == 0;
     const bool want = strncmp(name, "ffn_moe_topk-", 13) == 0 || is_inp;
     if (ask) {
         if (h->dump) dump_node(h, t, name);
@@ -93,6 +105,9 @@ bool hook_eval_cb(ggml_tensor * t, bool ask, void * ud) {
 
     const int layer = atoi(name + 13);
     const int64_t k = t->ne[0], n = t->ne[1];
+    // compute time between hook returns: layer L-1's experts (CPU) + layer L's attention + router (GPU)
+    const auto now = Clock::now();
+    if (n == 1 && layer > 0 && h->has_last) h->t_between += std::chrono::duration<double>(now - h->last_return).count();
     if (t->type != GGML_TYPE_I32 || layer < 0 || layer >= h->n_layer) { h->bad++; return true; }
     h->calls++;
     if (h->mode != Mode::fetch && h->mode != Mode::cache) return true;
@@ -109,6 +124,17 @@ bool hook_eval_cb(ggml_tensor * t, bool ask, void * ud) {
             memcpy(&v, buf.data() + i * t->nb[0] + j * t->nb[1], sizeof v);
             if (std::find(ex.begin(), ex.end(), v) == ex.end()) ex.push_back(v);
         }
+    if (h->pg && h->one_sync) {
+        char want_name[32];
+        snprintf(want_name, sizeof want_name, "ffn_inp-%d", layer);
+        ggml_tensor * inp = find_ffn_inp(t, want_name);
+        if (inp) on_ffn_inp(h, inp, layer);   // predicts + queues layer L+1 before L's demand fetch
+        else if (!h->warned_no_inp) {
+            h->warned_no_inp = true;
+            fprintf(stderr, "ramgod: %s not reachable from the router output; using a separate sync point\n", want_name);
+            h->one_sync = false;
+        }
+    }
     if (n == 1 && h->pg) {
         score(h->pred[layer], ex, h->pg_m, h->st);
         score(h->pred_self[layer], ex, h->pg_m, h->st_self);
@@ -116,5 +142,7 @@ bool hook_eval_cb(ggml_tensor * t, bool ask, void * ud) {
     }
     if (h->cache) h->cache->ensure(layer, ex.data(), (int) ex.size());
     else h->fetcher->fetch(layer, ex.data(), (int) ex.size());
+    h->last_return = Clock::now();
+    h->has_last = true;
     return true;
 }

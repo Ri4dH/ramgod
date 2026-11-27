@@ -10,6 +10,7 @@
 #include "options.h"
 #include "pregate.h"
 
+#include <chrono>
 #include <cstdint>
 #include <vector>
 
@@ -34,8 +35,13 @@ struct Hook {
     int pg_ahead = 1;                               // 2: also prefetch layer L+2
     int pg_m2 = 2;                                  // experts prefetched for layer L+2
     bool pg_stats = false;                          // also score self-check and 2-ahead predictions
+    bool one_sync = true;                           // read ffn_inp at the topk callback (1 stop per layer)
+    bool warned_no_inp = false;
 
     double t_inp_read = 0, t_inp_rank = 0, t_inp_prefetch = 0, t_topk_read = 0;   // seconds in the hook
+    double t_between = 0;                           // layer-to-layer compute (decode), seconds
+    std::chrono::steady_clock::time_point last_return;
+    bool has_last = false;
     std::vector<int32_t> scratch;
 };
 

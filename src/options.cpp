@@ -93,6 +93,7 @@ Opts parse_options(int argc, char ** argv) {
         else if (s == "--pregate") { o.pregate_m = inext(); o.pregate = o.pregate_m > 0; o.pregate_set = true; }
         else if (s == "--pregate-dry") o.pregate_dry = true;
         else if (s == "--pregate-stats") o.pregate_stats = true;
+        else if (s == "--two-sync") o.two_sync = true;
         else if (s == "--io") {
             const std::string v = next();
             if (v != "advise" && v != "pread") usage();
@@ -116,6 +117,7 @@ Opts parse_options(int argc, char ** argv) {
         else if (s == "--dump-nodes") o.dump = true;
         else if (s == "-v" || s == "--verbose") o.verbose = true;
         else if (s == "-s") o.bench_s = atof(next().c_str());
+        else if (s == "--compute-floor") o.compute_floor = inext();
         else usage();
     }
     if (o.mode == Mode::cache && o.cache <= 0) o.cache = 8;

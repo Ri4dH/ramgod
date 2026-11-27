@@ -20,7 +20,7 @@ struct Opts {
     // fetcher
     int io_threads = 8, chunk_mb = 4;
     bool io_advise = true;           // zero-copy reads (A/B: +7%)
-    bool prefault = false;           // I/O threads pre-touch read pages in llama.cpp's mapping (A/B: no gain)
+    bool prefault = false;           // toucher threads pre-map read pages in llama.cpp's mapping
     int pregate_ahead = 1;           // also prefetch for layer L+2 when 2
     int pregate_m2 = 2;              // experts prefetched for layer L+2 (most confident first)
     int cache = 0;                   // LFU set of N experts per layer (fetch: steering, cache: owned RAM)
@@ -32,6 +32,7 @@ struct Opts {
     int pregate_m = -1;              // -1 = the model's top-k (4 for gpt-oss, 8 for qwen3moe)
     bool pregate_dry = false;
     bool pregate_stats = false;      // score the self-check and 2-ahead predictions too
+    bool two_sync = false;           // old behaviour: a separate graph stop for ffn_inp (A/B only)
 
     // llama.cpp knobs (also used to give the plain-llama.cpp baseline its best settings)
     int poll = -1;                   // CPU threadpool polling level 0..100 (-1 = llama.cpp default)
@@ -48,6 +49,7 @@ struct Opts {
     bool dump = false;
     bool verbose = false;            // show llama.cpp logs
     double bench_s = 3.0;
+    int compute_floor = 0;           // run: decode one token N times at the same position (no I/O)
 };
 
 Opts parse_options(int argc, char ** argv);
